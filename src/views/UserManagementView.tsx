@@ -1,18 +1,36 @@
 import React, { useState, useEffect } from 'react';
-import { Users, UserPlus, Edit3, Key, Shield, ShieldAlert, CheckCircle, XCircle, ArrowLeft, Loader2, RefreshCw, AlertCircle, Copy, Check } from 'lucide-react';
+import { Users, UserPlus, Edit3, Key, Shield, ShieldAlert, ShieldCheck, CheckCircle, XCircle, ArrowLeft, Loader2, RefreshCw, AlertCircle, Copy, Check, Save } from 'lucide-react';
 import { Usuario, PerfilUsuario } from '../types';
 import { api } from '../services/api';
 
 interface UserManagementViewProps {
   onBack: () => void;
   currentUser: Usuario;
+  responsavelSHEAtual?: string;
+  responsavelSHEMeta?: { atualizadoEm?: string; atualizadoPor?: string };
+  onResponsavelSHEUpdated?: (nome: string, meta?: { atualizadoEm?: string; atualizadoPor?: string }) => void;
 }
 
-export const UserManagementView: React.FC<UserManagementViewProps> = ({ onBack, currentUser }) => {
+export const UserManagementView: React.FC<UserManagementViewProps> = ({
+  onBack,
+  currentUser,
+  responsavelSHEAtual = '',
+  responsavelSHEMeta,
+  onResponsavelSHEUpdated
+}) => {
   const [usuarios, setUsuarios] = useState<Usuario[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Estado para configuração global exclusiva do ADM: Responsável SHE pelo DDS
+  const [responsavelSHEInput, setResponsavelSHEInput] = useState(responsavelSHEAtual);
+  const [responsavelSHEInfo, setResponsavelSHEInfo] = useState<{ nome: string; atualizadoEm?: string; atualizadoPor?: string }>({
+    nome: responsavelSHEAtual,
+    atualizadoEm: responsavelSHEMeta?.atualizadoEm,
+    atualizadoPor: responsavelSHEMeta?.atualizadoPor
+  });
+  const [savingSHE, setSavingSHE] = useState(false);
 
   // Modal States
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -48,9 +66,68 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onBack, 
     }
   };
 
+  const carregarResponsavelSHE = async () => {
+    try {
+      const res = await api.obterResponsavelSHE();
+      if (res.sucesso && res.responsavelSHE) {
+        setResponsavelSHEInput(res.responsavelSHE);
+        setResponsavelSHEInfo({
+          nome: res.responsavelSHE,
+          atualizadoEm: res.atualizadoEm,
+          atualizadoPor: res.atualizadoPor
+        });
+      }
+    } catch {
+      // mantém valor atual recebido por props
+    }
+  };
+
   useEffect(() => {
     carregarUsuarios();
+    carregarResponsavelSHE();
   }, []);
+
+  useEffect(() => {
+    if (responsavelSHEAtual && !responsavelSHEInfo.nome) {
+      setResponsavelSHEInput(responsavelSHEAtual);
+      setResponsavelSHEInfo((prev) => ({ ...prev, nome: responsavelSHEAtual }));
+    }
+  }, [responsavelSHEAtual]);
+
+  const handleSaveResponsavelSHE = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nomeLimpo = responsavelSHEInput.replace(/\s+/g, ' ').trim();
+    if (!nomeLimpo) {
+      setError('Informe o nome do Responsável SHE pelo DDS.');
+      return;
+    }
+
+    setSavingSHE(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await api.definirResponsavelSHE(nomeLimpo);
+      if (res.sucesso && res.responsavelSHE) {
+        setResponsavelSHEInput(res.responsavelSHE);
+        setResponsavelSHEInfo({
+          nome: res.responsavelSHE,
+          atualizadoEm: res.atualizadoEm,
+          atualizadoPor: res.atualizadoPor
+        });
+        onResponsavelSHEUpdated?.(res.responsavelSHE, {
+          atualizadoEm: res.atualizadoEm,
+          atualizadoPor: res.atualizadoPor
+        });
+        setSuccessMsg(`Responsável SHE pelo DDS atualizado para "${res.responsavelSHE}". Novos registros usarão automaticamente este responsável (DDS antigos permanecem preservados).`);
+      } else {
+        setError(res.erro || 'Não foi possível atualizar o Responsável SHE pelo DDS.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Erro ao salvar Responsável SHE pelo DDS.');
+    } finally {
+      setSavingSHE(false);
+    }
+  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -243,6 +320,69 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ onBack, 
               Fechar
             </button>
           </div>
+        )}
+
+        {/* Configuração Exclusiva ADM: Responsável SHE pelo DDS */}
+        {String(currentUser?.perfil || '').toUpperCase() === 'ADMIN' && (
+          <form
+            onSubmit={handleSaveResponsavelSHE}
+            className="bg-[#1A1C1E] rounded-2xl border border-yellow-500/30 p-5 sm:p-6 shadow-md space-y-4"
+            id="painel-responsavel-she-admin"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-gray-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-yellow-400/10 border border-yellow-400/30 text-yellow-400">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    Responsável SHE pelo DDS
+                  </h2>
+                  <p className="text-xs text-gray-400">
+                    Controle exclusivo do Administrador. Aplicado automaticamente nos novos registros de DDS sem alterar registros antigos.
+                  </p>
+                </div>
+              </div>
+              {responsavelSHEInfo.nome && (
+                <span className="text-xs font-semibold text-yellow-300 bg-yellow-500/10 border border-yellow-500/20 px-3 py-1 rounded-full shrink-0">
+                  Atual: {responsavelSHEInfo.nome}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+              <div className="flex-1 space-y-1.5">
+                <label htmlFor="input-responsavel-she-admin" className="text-xs font-bold uppercase tracking-wider text-gray-300">
+                  Nome do Responsável SHE Oficial
+                </label>
+                <input
+                  id="input-responsavel-she-admin"
+                  type="text"
+                  maxLength={150}
+                  value={responsavelSHEInput}
+                  onChange={(e) => setResponsavelSHEInput(e.target.value)}
+                  placeholder="Digite o nome do Responsável SHE pelo DDS"
+                  className="w-full px-4 py-2.5 rounded-xl bg-[#111214] border border-gray-700 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-yellow-400"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingSHE || !responsavelSHEInput.trim()}
+                className="py-2.5 px-5 rounded-xl bg-yellow-400 hover:bg-yellow-300 disabled:opacity-50 text-black font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shrink-0"
+                id="btn-salvar-responsavel-she-admin"
+              >
+                {savingSHE ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                <span>{savingSHE ? 'Salvando...' : 'Salvar Responsável SHE'}</span>
+              </button>
+            </div>
+
+            {(responsavelSHEInfo.atualizadoEm || responsavelSHEInfo.atualizadoPor) && (
+              <p className="text-[11px] text-gray-500">
+                Última atualização{responsavelSHEInfo.atualizadoPor ? ` por ${responsavelSHEInfo.atualizadoPor}` : ''}{responsavelSHEInfo.atualizadoEm ? ` em ${responsavelSHEInfo.atualizadoEm}` : ''}.
+              </p>
+            )}
+          </form>
         )}
 
         {/* User Table */}

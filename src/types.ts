@@ -1,5 +1,7 @@
 export type Emociograma = 'BOM' | 'REGULAR' | 'RUIM';
 
+export type CarteiraDDPS = 'Carteira Maior' | 'Carteira Menor';
+
 export interface DDPSStatus {
   semana: number | string;
   data: string;
@@ -9,6 +11,8 @@ export interface DDPSStatus {
   diaSemanaNumero: number;
   timestamp: number;
   responsavelPadrao?: string;
+  responsavelSheAtualizadoEm?: string;
+  responsavelSheAtualizadoPor?: string;
 }
 
 export interface Funcionario {
@@ -45,6 +49,7 @@ export interface DDS {
   conteudo: string;
   local: string;
   responsavel: string;
+  carteira?: CarteiraDDPS | '';
   observacoes?: string;
   status?: 'realizado' | 'pendente' | 'finalizado';
   participantes?: Participante[];
@@ -93,6 +98,7 @@ export interface DiaSemanaProgramacao {
   numero: number;
   realizado: boolean;
   dds?: DDS;
+  ddsList?: DDS[];
 }
 
 export type PerfilUsuario = 'ADMIN' | 'TST' | 'ENCARREGADO';

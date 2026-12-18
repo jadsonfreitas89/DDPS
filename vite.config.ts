@@ -9,6 +9,29 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'disable-hmr-websocket-client',
+        apply: 'serve',
+        enforce: 'post',
+        transform(code, id) {
+          if (id.includes('vite/dist/client/client.mjs') || id.includes('/@vite/client')) {
+            return code
+              .replace(
+                /async\s+connect\s*\(\s*handlers\s*\)\s*\{/,
+                'async connect(handlers) { return;'
+              )
+              .replace(
+                /async\s+disconnect\s*\(\s*\)\s*\{\s*await\s+wsTransport\.disconnect\(\);/,
+                'async disconnect() { return;'
+              )
+              .replace(
+                /send\s*\(\s*data\s*\)\s*\{\s*wsTransport\.send\(data\);/,
+                'send(data) { return;'
+              );
+          }
+          return null;
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: 'auto',
@@ -110,6 +133,7 @@ export default defineConfig(() => {
     },
     server: {
       hmr: false,
+      ws: false,
       watch: null,
     },
   };

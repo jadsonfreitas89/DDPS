@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { DDPSStatus, DDS, Participante, Usuario } from '../types';
+import { DDPSStatus, DDS, Participante, Usuario, CarteiraDDPS } from '../types';
 import { api } from '../services/api';
 import { Button } from '../components/Button';
+import { CarteiraPDFModal } from '../components/CarteiraPDFModal';
 import { X, MapPin, User, Users, ShieldCheck, FileDown, Trash2, AlertTriangle, CloudUpload, Check } from 'lucide-react';
 import { formatarDataHora } from '../utils/dateFormatter';
-import { gerarPDFSemanalDDPS } from '../utils/pdfGenerator';
+import { gerarPDFIndividualDDPS, gerarPDFSemanalDDPS } from '../utils/pdfGenerator';
+import { contarPorCarteira, getCarteiraDarkBadgeClasses, normalizarCarteira } from '../utils/carteiraUtils';
 
 interface DDSDetailModalProps {
   dds: DDS | null;
@@ -27,6 +29,8 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
   const [participantes, setParticipantes] = useState<Participante[]>([]);
   const [isLoadingParts, setIsLoadingParts] = useState(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [pdfModalMode, setPdfModalMode] = useState<'individual' | 'semana' | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   // Estados para exclusão
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
@@ -60,15 +64,41 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
     }
   };
 
-  const handleExportPDF = async () => {
-    if (isGeneratingPdf) return;
-    if (!currentDDS) return;
+  const handleExportIndividualPDF = () => {
+    if (isGeneratingPdf || !currentDDS) return;
+    setPdfError(null);
+    setPdfModalMode('individual');
+  };
+
+  const handleExportWeeklyPDF = () => {
+    if (isGeneratingPdf || !currentDDS) return;
+    setPdfError(null);
+    setPdfModalMode('semana');
+  };
+
+  const handleConfirmarPDFModal = async (carteira: CarteiraDDPS) => {
+    if (!currentDDS || !pdfModalMode) return;
     setIsGeneratingPdf(true);
+    setPdfError(null);
     try {
-      const listParaPDF = ddsSemana && ddsSemana.length > 0 ? ddsSemana : [currentDDS];
-      await gerarPDFSemanalDDPS(status, listParaPDF);
-    } catch (err) {
-      console.error('Erro ao gerar PDF semanal a partir do modal:', err);
+      if (pdfModalMode === 'individual') {
+        await gerarPDFIndividualDDPS(
+          status,
+          {
+            ...currentDDS,
+            participantes: participantes.length > 0 ? participantes : currentDDS.participantes
+          },
+          carteira
+        );
+      } else {
+        const listParaPDF = ddsSemana && ddsSemana.length > 0 ? ddsSemana : [currentDDS];
+        await gerarPDFSemanalDDPS(status, listParaPDF, carteira);
+      }
+      setPdfModalMode(null);
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF a partir do modal:', err);
+      setPdfError(err?.message || 'Não foi possível gerar o PDF.');
+      setPdfModalMode(null);
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -218,6 +248,14 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
               <span className="text-xs text-slate-400">
                 {formatarDataHora(currentDDS.data, currentDDS.horario)}
               </span>
+              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[10px]">
+                {currentDDS.idDDS}
+              </span>
+              {normalizarCarteira(currentDDS.carteira) && (
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold ${getCarteiraDarkBadgeClasses(currentDDS.carteira)}`}>
+                  {normalizarCarteira(currentDDS.carteira)}
+                </span>
+              )}
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-white">
               {currentDDS.tema}
@@ -255,19 +293,19 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
             <div className="p-3 rounded-xl bg-slate-850 border border-slate-700/60 flex items-center gap-2.5">
               <User className="w-4 h-4 text-emerald-400 shrink-0" />
               <div>
-                <span className="text-[11px] text-slate-400 block font-semibold">Responsável</span>
+                <span className="text-[11px] text-slate-400 block font-semibold">Responsável SHE</span>
                 <span className="text-white font-bold">{currentDDS.responsavel}</span>
               </div>
             </div>
           </div>
 
-          {/* Encarregado Responsável e Assinatura */}
+          {/* Responsável pelo DDS e Assinatura */}
           <div className="p-3.5 rounded-xl bg-slate-850 border border-slate-700/60 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs sm:text-sm">
             <div className="flex items-center gap-2.5 w-full sm:w-auto">
               <User className="w-4 h-4 text-emerald-400 shrink-0" />
               <div>
-                <span className="text-[11px] text-slate-400 block font-semibold">Encarregado Responsável pelo DDS</span>
-                <span className="text-white font-bold">{currentDDS.encarregadoNome || currentDDS.responsavel || 'Não informado'}</span>
+                <span className="text-[11px] text-slate-400 block font-semibold">Responsável pelo DDS</span>
+                <span className="text-white font-bold">{currentDDS.encarregadoNome || 'Não informado'}</span>
               </div>
             </div>
 
@@ -280,7 +318,7 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
                   <div className="w-28 h-10 bg-white rounded border border-slate-300 flex items-center justify-center p-0.5 overflow-hidden">
                     <img
                       src={currentDDS.assinaturaEncarregado}
-                      alt="Assinatura Encarregado"
+                      alt="Assinatura do Responsável pelo DDS"
                       className="max-h-full object-contain"
                       referrerPolicy="no-referrer"
                     />
@@ -359,19 +397,39 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
           </div>
         </div>
 
-        <div className="pt-2 border-t border-slate-800 flex flex-col sm:flex-row gap-2.5">
+        {pdfError && (
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs font-semibold text-red-300">
+            {pdfError}
+          </div>
+        )}
+
+        <div className="pt-2 border-t border-slate-800 flex flex-col sm:flex-row flex-wrap gap-2.5">
           <Button
             type="button"
             variant="primary"
             size="md"
             fullWidth
             disabled={isGeneratingPdf}
-            onClick={handleExportPDF}
+            onClick={handleExportIndividualPDF}
             leftIcon={<FileDown className={`w-4 h-4 ${isGeneratingPdf ? 'animate-bounce text-black' : 'text-black'}`} />}
-            className="py-2.5 text-xs font-bold uppercase tracking-wider text-black"
+            className="py-2.5 text-xs font-bold uppercase tracking-wider text-black sm:flex-1"
+            id="btn-pdf-individual-ddps"
           >
-            {isGeneratingPdf ? 'GERANDO PDF...' : 'BAIXAR FOLHA SEMANAL (PDF)'}
+            {isGeneratingPdf ? 'GERANDO PDF...' : 'BAIXAR PDF DESTE DDPS'}
           </Button>
+          {ddsSemana && ddsSemana.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="md"
+              disabled={isGeneratingPdf}
+              onClick={handleExportWeeklyPDF}
+              leftIcon={<FileDown className="w-4 h-4" />}
+              className="py-2.5 text-xs font-bold uppercase tracking-wider"
+            >
+              Folha Semanal
+            </Button>
+          )}
           {isAdmin && (
             <Button
               type="button"
@@ -400,6 +458,27 @@ export const DDSDetailModal: React.FC<DDSDetailModalProps> = ({
           </Button>
         </div>
       </div>
+
+      <CarteiraPDFModal
+        isOpen={Boolean(pdfModalMode)}
+        title={pdfModalMode === 'individual' ? 'PDF Individual do DDPS' : 'Folha Semanal (PDF)'}
+        description={
+          pdfModalMode === 'individual'
+            ? normalizarCarteira(currentDDS.carteira)
+              ? `Confirme a carteira do registro ${currentDDS.idDDS} para gerar o PDF sem misturar informações.`
+              : `Este registro antigo (${currentDDS.idDDS}) não possui carteira salva. Selecione obrigatoriamente a carteira para emitir o PDF.`
+            : 'Selecione obrigatoriamente a carteira para gerar a folha semanal sem misturar os registros.'
+        }
+        counts={
+          pdfModalMode === 'semana'
+            ? contarPorCarteira(ddsSemana && ddsSemana.length > 0 ? ddsSemana : [currentDDS])
+            : undefined
+        }
+        lockedCarteira={pdfModalMode === 'individual' ? normalizarCarteira(currentDDS.carteira) : ''}
+        isLoading={isGeneratingPdf}
+        onConfirm={handleConfirmarPDFModal}
+        onCancel={() => setPdfModalMode(null)}
+      />
     </div>
   );
 };

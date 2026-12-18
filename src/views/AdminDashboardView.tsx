@@ -20,9 +20,11 @@ import {
   Printer,
   FileText
 } from 'lucide-react';
-import { DDS, DDPSStatus, Usuario } from '../types';
+import { DDS, DDPSStatus, Usuario, CarteiraDDPS } from '../types';
 import { Button } from '../components/Button';
+import { CarteiraPDFModal } from '../components/CarteiraPDFModal';
 import { gerarRelatorioGerencialPDF } from '../utils/pdfGenerator';
+import { contarPorCarteira, filtrarDDSPorCarteira, getCarteiraBadgeClasses, normalizarCarteira } from '../utils/carteiraUtils';
 import { 
   CONFIG_DDS_METAS, 
   calcularDuracaoMinutos, 
@@ -65,8 +67,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [dataFimCustom, setDataFimCustom] = useState<string>('');
   const [filtroResponsavel, setFiltroResponsavel] = useState<string>('todos');
   const [filtroTipoDDPS, setFiltroTipoDDPS] = useState<FiltroTipo>('todos');
+  const [filtroCarteira, setFiltroCarteira] = useState<'todos' | CarteiraDDPS | 'sem_carteira'>('todos');
   const [filtroClassificacao, setFiltroClassificacao] = useState<string>('todos');
   const [buscaTema, setBuscaTema] = useState<string>('');
+  const [showCarteiraPdfModal, setShowCarteiraPdfModal] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   // ==========================================================
   // SEGURANÇA: VALIDAÇÃO DE ACESSO EXCLUSIVO ADMIN
@@ -144,7 +149,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // ==========================================================
   // FILTRAGEM DOS REGISTROS
   // ==========================================================
-  const ddsFiltrados = useMemo(() => {
+  // Base filtrada sem aplicar o filtro de carteira (para mostrar contagem real de cada carteira no modal PDF)
+  const ddsFiltradosSemCarteira = useMemo(() => {
     const agora = new Date();
     const hojeZero = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate()).getTime();
 
@@ -208,17 +214,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     });
   }, [ddsProcessados, filtroPeriodo, dataInicioCustom, dataFimCustom, filtroTipoDDPS, filtroResponsavel, filtroClassificacao, buscaTema, status]);
 
+  const ddsFiltrados = useMemo(() => {
+    if (filtroCarteira === 'todos') return ddsFiltradosSemCarteira;
+    if (filtroCarteira === 'sem_carteira') {
+      return ddsFiltradosSemCarteira.filter(item => !normalizarCarteira(item.carteira));
+    }
+    return filtrarDDSPorCarteira(ddsFiltradosSemCarteira, filtroCarteira);
+  }, [ddsFiltradosSemCarteira, filtroCarteira]);
+
+  const countsCarteiraModal = useMemo(
+    () => contarPorCarteira(ddsFiltradosSemCarteira),
+    [ddsFiltradosSemCarteira]
+  );
+
   // ==========================================================
   // INDICADORES PRINCIPAIS & COMPLEMENTARES COM SEGREGAÇÃO GERAL
   // ==========================================================
-  const metricas = useMemo(() => {
-    const totalDDPS = ddsFiltrados.length;
-    const finalizados = ddsFiltrados.filter(d => d.isFinalizado);
-    const abertos = ddsFiltrados.filter(d => !d.isFinalizado);
+  const calcularMetricas = (lista: typeof ddsProcessados) => {
+    const totalDDPS = lista.length;
+    const finalizados = lista.filter(d => d.isFinalizado);
+    const abertos = lista.filter(d => !d.isFinalizado);
 
     // SEGREGAÇÃO: CONVENCIONAIS VS GERAIS
-    const convencionais = ddsFiltrados.filter(d => !d.isGeral);
-    const gerais = ddsFiltrados.filter(d => d.isGeral);
+    const convencionais = lista.filter(d => !d.isGeral);
+    const gerais = lista.filter(d => d.isGeral);
 
     const finalizadosConvencionais = finalizados.filter(d => !d.isGeral);
     const finalizadosGerais = finalizados.filter(d => d.isGeral);
@@ -294,14 +313,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
     // --- ESTATÍSTICAS GERAIS (NÃO EXCLUEM DDPS GERAL) ---
     let totalParticipantes = 0;
-    ddsFiltrados.forEach(d => {
+    lista.forEach(d => {
       totalParticipantes += (d.participantesQtd || d.participantes?.length || 0);
     });
     const mediaParticipantes = totalDDPS > 0 ? (totalParticipantes / totalDDPS).toFixed(1) : '0';
 
     // Ranking de Temas (todos)
     const mapTemas: Record<string, number> = {};
-    ddsFiltrados.forEach(d => {
+    lista.forEach(d => {
       const t = (d.tema || 'Tema não informado').trim();
       mapTemas[t] = (mapTemas[t] || 0) + 1;
     });
@@ -327,7 +346,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       participantesTotal: number;
     }> = {};
 
-    ddsFiltrados.forEach(d => {
+    lista.forEach(d => {
       const r = (d.responsavel || 'Não informado').trim();
       if (!mapResp[r]) {
         mapResp[r] = { 
@@ -429,7 +448,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         apos0740: faixaApos0740
       }
     };
-  }, [ddsFiltrados]);
+  };
+
+  const metricas = useMemo(() => calcularMetricas(ddsFiltrados), [ddsFiltrados]);
 
   // ==========================================================
   // EXPORTAÇÃO DE RELATÓRIO PARA CSV COM MODALIDADE
@@ -491,8 +512,33 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   };
 
   const exportarRelatorioPDF = () => {
-    if (ddsFiltrados.length === 0) return;
-    gerarRelatorioGerencialPDF(ddsFiltrados, metricas, filtroPeriodo, filtroResponsavel);
+    setPdfError(null);
+    setShowCarteiraPdfModal(true);
+  };
+
+  const handleConfirmarPDFGerencial = (carteira: CarteiraDDPS) => {
+    setPdfError(null);
+    try {
+      const registrosCarteira = filtrarDDSPorCarteira(ddsFiltradosSemCarteira, carteira);
+      if (registrosCarteira.length === 0) {
+        setPdfError(`Nenhum registro de ${carteira} encontrado com os filtros atuais.`);
+        setShowCarteiraPdfModal(false);
+        return;
+      }
+      const metricasCarteira = calcularMetricas(registrosCarteira);
+      gerarRelatorioGerencialPDF(
+        registrosCarteira,
+        metricasCarteira,
+        filtroPeriodo,
+        filtroResponsavel,
+        carteira
+      );
+      setShowCarteiraPdfModal(false);
+    } catch (err: any) {
+      console.error('Erro ao gerar relatório gerencial PDF:', err);
+      setPdfError(err?.message || 'Não foi possível gerar o relatório PDF.');
+      setShowCarteiraPdfModal(false);
+    }
   };
 
   return (
@@ -533,7 +579,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <button
             type="button"
             onClick={exportarRelatorioPDF}
-            disabled={ddsFiltrados.length === 0}
+            disabled={ddsFiltradosSemCarteira.length === 0}
             className="py-2.5 px-4 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-black text-xs uppercase tracking-wider transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed shadow-md"
             title="Exportar relatório gerencial em PDF corporativo"
           >
@@ -636,7 +682,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs">
+        {pdfError && (
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+            {pdfError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4 text-xs">
+          {/* 0. CARTEIRA */}
+          <div>
+            <label className="block font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+              Carteira
+            </label>
+            <select
+              value={filtroCarteira}
+              onChange={(e) => setFiltroCarteira(e.target.value as 'todos' | CarteiraDDPS | 'sem_carteira')}
+              className="w-full bg-gray-50 border border-gray-300 rounded-xl px-3 py-2.5 text-gray-900 font-semibold focus:outline-none focus:border-yellow-500 transition-colors"
+            >
+              <option value="todos">Todas as Carteiras</option>
+              <option value="Carteira Maior">Carteira Maior</option>
+              <option value="Carteira Menor">Carteira Menor</option>
+              <option value="sem_carteira">Antigos (sem carteira)</option>
+            </select>
+          </div>
+
           {/* 1. PERÍODO */}
           <div>
             <label className="block font-bold text-gray-700 uppercase tracking-wider mb-1.5">
@@ -1252,16 +1321,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
                       {/* MODALIDADE */}
                       <td className="py-3 px-3 whitespace-nowrap">
-                        {item.isGeral ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-indigo-100 text-indigo-700 border border-indigo-200">
-                            <Sparkles className="w-3 h-3 text-indigo-600" />
-                            DDPS Geral
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                            Convencional
-                          </span>
-                        )}
+                        <div className="flex flex-col items-start gap-1">
+                          {item.isGeral ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-indigo-100 text-indigo-700 border border-indigo-200">
+                              <Sparkles className="w-3 h-3 text-indigo-600" />
+                              DDPS Geral
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                              Convencional
+                            </span>
+                          )}
+                          {normalizarCarteira(item.carteira) && (
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold ${getCarteiraBadgeClasses(item.carteira)}`}>
+                              {normalizarCarteira(item.carteira)}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* RESPONSÁVEL */}
@@ -1350,6 +1426,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         )}
       </div>
 
+      <CarteiraPDFModal
+        isOpen={showCarteiraPdfModal}
+        title="Relatório Gerencial (PDF)"
+        description="Para não misturar indicadores nem registros, selecione obrigatoriamente qual carteira deseja incluir no Relatório Gerencial PDF."
+        counts={countsCarteiraModal}
+        onConfirm={handleConfirmarPDFGerencial}
+        onCancel={() => setShowCarteiraPdfModal(false)}
+      />
     </div>
   );
 };

@@ -4,6 +4,7 @@ import { Button } from '../components/Button';
 import { ConfirmationModal } from '../components/ConfirmationModal';
 import { SignaturePad } from '../components/SignaturePad';
 import { formatarDataHora } from '../utils/dateFormatter';
+import { getCarteiraBadgeClasses, normalizarCarteira } from '../utils/carteiraUtils';
 import {
   FileCheck,
   Edit,
@@ -66,7 +67,15 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {normalizarCarteira(dds.carteira) && (
+            <span className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold ${getCarteiraBadgeClasses(dds.carteira)}`}>
+              {normalizarCarteira(dds.carteira)}
+            </span>
+          )}
+          <span className="px-2.5 py-1 rounded-lg bg-gray-100 border border-gray-200 text-[11px] font-mono font-bold text-gray-600">
+            {dds.idDDS}
+          </span>
           <span className="px-3.5 py-1.5 rounded-xl bg-gray-50 border border-gray-200 text-xs font-bold text-gray-700 flex items-center gap-1.5">
             <Clock className="w-4 h-4 text-gray-500" />
             {formatarDataHora(dds.data, dds.horario)}
@@ -113,7 +122,7 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
             <div className="p-3.5 rounded-2xl bg-gray-50 border border-gray-200 flex items-center gap-3">
               <User className="w-5 h-5 text-gray-600 shrink-0" />
               <div>
-                <span className="text-xs text-gray-400 font-bold uppercase">Responsável</span>
+                <span className="text-xs text-gray-400 font-bold uppercase">Responsável SHE</span>
                 <p className="text-sm font-bold text-[#1A1C1E] truncate">{dds.responsavel}</p>
               </div>
             </div>
@@ -128,12 +137,12 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
         </div>
       </div>
 
-      {/* BLOCO EXTRA: ASSINATURA DO ENCARREGADO RESPONSÁVEL */}
+      {/* BLOCO EXTRA: ASSINATURA DO RESPONSÁVEL PELO DDS */}
       {dds.assinaturaEncarregado ? (
         <div className="bg-white rounded-3xl p-6 sm:p-7 border border-gray-200 shadow-xs flex flex-col gap-4" id="bloco-assinatura-encarregado">
           <div className="border-b border-gray-100 pb-3 flex items-center justify-between">
             <span className="text-xs uppercase font-bold tracking-wider text-gray-500 flex items-center gap-1.5">
-              ✍️ Assinatura do Encarregado Responsável
+              ✍️ Assinatura do Responsável pelo DDS
             </span>
             <span className="text-xs font-bold text-green-700 bg-green-50 px-2.5 py-0.5 rounded-full border border-green-200">
               Assinado
@@ -143,11 +152,11 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-2xl bg-gray-50 border border-gray-200">
             <div className="flex items-center gap-3 w-full sm:w-auto">
               <div className="w-10 h-10 rounded-full bg-[#0066FF]/10 text-[#0066FF] flex items-center justify-center font-bold">
-                E
+                {(dds.encarregadoNome || 'R').trim().charAt(0).toUpperCase()}
               </div>
               <div>
-                <p className="text-sm font-bold text-[#1A1C1E]">{dds.encarregadoNome || 'Encarregado'}</p>
-                <p className="text-xs text-gray-500">Encarregado Responsável pelo DDS</p>
+                <p className="text-sm font-bold text-[#1A1C1E]">{dds.encarregadoNome || 'Responsável pelo DDS'}</p>
+                <p className="text-xs text-gray-500">Responsável pelo DDS</p>
               </div>
             </div>
 
@@ -155,7 +164,7 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
               <div className="w-48 h-16 bg-white rounded-xl border border-gray-300 flex items-center justify-center p-1.5 overflow-hidden shadow-2xs">
                 <img
                   src={dds.assinaturaEncarregado}
-                  alt="Assinatura do Encarregado"
+                  alt="Assinatura do Responsável pelo DDS"
                   className="max-h-full object-contain"
                   referrerPolicy="no-referrer"
                 />
@@ -178,11 +187,11 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
         <div className="bg-white rounded-3xl p-6 sm:p-7 border border-gray-200 shadow-xs flex flex-col gap-4" id="bloco-assinatura-encarregado-pad">
           <div className="border-b border-gray-100 pb-3">
             <span className="text-xs uppercase font-bold tracking-wider text-gray-500">
-              ✍️ Recolhendo Assinatura do Encarregado
+              ✍️ Recolhendo Assinatura do Responsável pelo DDS
             </span>
           </div>
           <SignaturePad
-            funcionarioNome={dds.encarregadoNome || 'Encarregado'}
+            funcionarioNome={dds.encarregadoNome || 'Responsável pelo DDS'}
             onConfirm={async (base64) => {
               await onSignEncarregado(base64);
               setIsSigning(false);
@@ -194,10 +203,10 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
         <div className="bg-white rounded-3xl p-6 sm:p-7 border border-gray-200 shadow-xs flex flex-col gap-4 text-center items-center justify-center py-8" id="bloco-assinatura-encarregado-vazio">
           <span className="text-3xl">✍️</span>
           <h3 className="text-base font-bold text-[#1A1C1E] mt-2">
-            Assinatura do Encarregado Responsável Pendente
+            Assinatura do Responsável pelo DDS Pendente
           </h3>
           <p className="text-xs text-gray-500 mt-1 max-w-sm">
-            O encarregado <strong className="text-gray-800">{dds.encarregadoNome || 'selecionado'}</strong> precisa assinar o DDS para validar as orientações prestadas.
+            O responsável <strong className="text-gray-800">{dds.encarregadoNome || 'informado'}</strong> precisa assinar o DDS para validar as orientações prestadas.
           </p>
           <Button
             type="button"
@@ -206,7 +215,7 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
             onClick={() => setIsSigning(true)}
             className="mt-4 font-bold"
           >
-            Assinar como Encarregado
+            Assinar como Responsável pelo DDS
           </Button>
         </div>
       )}
@@ -364,9 +373,9 @@ export const ConferenceView: React.FC<ConferenceViewProps> = ({
       {(!dds.assinaturaEncarregado || participantesAssinados.length === 0) && (
         <p className="text-center text-xs text-red-500 font-semibold mt-1">
           {!dds.assinaturaEncarregado && participantesAssinados.length === 0
-            ? 'Para salvar, o encarregado precisa assinar e deve haver pelo menos 1 participante assinado.'
+            ? 'Para salvar, o responsável pelo DDS precisa assinar e deve haver pelo menos 1 participante assinado.'
             : !dds.assinaturaEncarregado
-            ? 'Para salvar, o encarregado responsável precisa assinar o DDS no bloco acima.'
+            ? 'Para salvar, o responsável pelo DDS precisa assinar no bloco acima.'
             : 'Para salvar, deve haver pelo menos 1 participante com assinatura coletada.'}
         </p>
       )}

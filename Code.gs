@@ -401,6 +401,11 @@ function doGet(e) {
         exigirAutenticacao(token);
         return respostaJSON(obterRascunhoDDS());
       }
+
+      if (acao === 'obterResponsavelSHE') {
+        exigirAutenticacao(token);
+        return respostaJSON(obterResponsavelSHE());
+      }
     }
 
     return respostaJSON({
@@ -640,25 +645,28 @@ function doPost(e) {
         exigirAutenticacao(token);
         return respostaJSON(alterarFuncionario(dados.idFuncionario || dados.id, dados.nome, dados.funcao || dados.cargo, dados.ativo));
 
+      case 'definirResponsavelSHE':
+        return respostaJSON(definirResponsavelSHE(token, dados.responsavelSHE || dados.responsavel || dados.nome));
+
       case 'criarDDS':
       case 'criarDds':
-        exigirAutenticacao(token);
+        var sessaoCriar = exigirAutenticacao(token);
         return respostaJSON(executarComIdempotenciaELock(
           dados.syncOperationId || dados.clientOfflineId,
           'criarDDS',
           dados,
-          function() { return criarDDS(dados); }
+          function() { return criarDDS(dados, sessaoCriar); }
         ));
 
       case 'atualizarDDS':
       case 'atualizarDds':
       case 'editarDDS':
-        exigirAutenticacao(token);
+        var sessaoAtualizar = exigirAutenticacao(token);
         return respostaJSON(executarComIdempotenciaELock(
           dados.syncOperationId || dados.clientOfflineId,
           'atualizarDDS',
           dados,
-          function() { return atualizarDDS(dados); }
+          function() { return atualizarDDS(dados, sessaoAtualizar); }
         ));
 
       case 'registrarAssinaturaEncarregado':
@@ -682,16 +690,16 @@ function doPost(e) {
             Logger.log('Aviso ao persistir horario em registrarAssinaturaEncarregado: ' + errHorarioAss.message);
           }
         }
-        return respostaJSON(registrarAssinatura(dados.idDDS, dados.idFuncionario || dados.id, dados.assinatura, 'ENCARREGADO'));
+        return respostaJSON(registrarAssinatura(dados.idDDS, dados.idFuncionario || dados.id || 'RESPONSAVEL_DDS', dados.assinatura, 'ENCARREGADO'));
 
       case 'salvarDDSCompleto':
       case 'salvarEtapaDDS':
-        exigirAutenticacao(token);
+        var sessaoCompleto = exigirAutenticacao(token);
         return respostaJSON(executarComIdempotenciaELock(
           dados.syncOperationId || dados.clientOfflineId,
           'salvarDDSCompleto',
           dados,
-          function() { return salvarDDSCompleto(dados); }
+          function() { return salvarDDSCompleto(dados, sessaoCompleto); }
         ));
 
       case 'salvarParticipantes':
@@ -1642,7 +1650,7 @@ function TESTAR_FUNCIONARIOS() {
  * DDS
  * ============================================================ */
 
-function criarDDS(dados) {
+function criarDDS(dados, sessao) {
 
   dados = dados || {};
 
@@ -1661,10 +1669,13 @@ function criarDDS(dados) {
       dados.local || ''
     ).trim();
 
-  var responsavel =
-    String(
-      dados.responsavel || ''
-    ).trim();
+  var responsavelConfigurado = obterResponsavelSHEValor();
+  var isAdmin = sessao && String(sessao.perfil || '').toUpperCase() === 'ADMIN';
+  var responsavelInformado = String(dados.responsavel || '').trim();
+  // Controle exclusivo do ADM: usuários comuns recebem sempre o Responsável SHE oficial configurado
+  var responsavel = isAdmin
+    ? (responsavelInformado || responsavelConfigurado || 'Engenharia / SESMT')
+    : (responsavelConfigurado || 'Engenharia / SESMT');
 
   var observacoes =
     String(
@@ -1690,10 +1701,17 @@ function criarDDS(dados) {
     );
   }
 
+  var carteira = normalizarCarteira(dados.carteira);
+  if (!carteira) {
+    throw new Error(
+      'Selecione a carteira do DDPS (Carteira Maior ou Carteira Menor).'
+    );
+  }
+
   if (!responsavel) {
 
     throw new Error(
-      'Informe o responsável pelo DDS.'
+      'Informe o Responsável SHE pelo DDS.'
     );
   }
 
@@ -1727,10 +1745,22 @@ function criarDDS(dados) {
       agora
     );
 
-  var idDDS =
-    gerarIdDDS(
-      agora
-    );
+  var idDDS = gerarIdDDS(agora);
+  // Garante unicidade absoluta mesmo em criações simultâneas no mesmo segundo/dia
+  var ultimaLinhaCheck = sheet.getLastRow();
+  if (ultimaLinhaCheck >= 2) {
+    var idsExistentes = sheet.getRange(2, 1, ultimaLinhaCheck - 1, 1).getValues();
+    var mapaIds = {};
+    for (var idxId = 0; idxId < idsExistentes.length; idxId++) {
+      var idEx = String(idsExistentes[idxId][0] || '').trim();
+      if (idEx) mapaIds[idEx] = true;
+    }
+    var tentativasId = 0;
+    while (mapaIds[idDDS] && tentativasId < 20) {
+      idDDS = gerarIdDDS(new Date());
+      tentativasId++;
+    }
+  }
 
   var encarregadoId = String(dados.encarregadoId || '').trim();
   var encarregadoNome = String(dados.encarregadoNome || '').trim();
@@ -1763,7 +1793,13 @@ function criarDDS(dados) {
 
     encarregadoId,
 
-    encarregadoNome
+    encarregadoNome,
+
+    '',
+
+    '',
+
+    carteira
 
   ]);
 
@@ -1799,9 +1835,9 @@ function criarDDS(dados) {
 
   SpreadsheetApp.flush();
 
-  if (dados.assinaturaEncarregado && encarregadoId) {
+  if (dados.assinaturaEncarregado) {
     try {
-      registrarAssinatura(idDDS, encarregadoId, dados.assinaturaEncarregado, 'ENCARREGADO');
+      registrarAssinatura(idDDS, encarregadoId || 'RESPONSAVEL_DDS', dados.assinaturaEncarregado, 'ENCARREGADO');
     } catch (errAssinaturaEnc) {
       Logger.log('Erro ao salvar assinatura inicial do encarregado: ' + errAssinaturaEnc.message);
     }
@@ -1817,6 +1853,7 @@ function criarDDS(dados) {
   Logger.log('TEMA=' + tema);
   Logger.log('LOCAL=' + local);
   Logger.log('RESPONSAVEL=' + responsavel);
+  Logger.log('CARTEIRA=' + carteira);
   Logger.log('STATUS=ABERTO');
   Logger.log('==============================================');
 
@@ -1847,6 +1884,9 @@ function criarDDS(dados) {
 
     responsavel:
       responsavel,
+
+    carteira:
+      carteira,
 
     observacoes:
       observacoes,
@@ -1902,7 +1942,7 @@ function gerarIdDDS(data) {
 
   var aleatorio =
     Math.floor(
-      Math.random() * 1000
+      Math.random() * 10000
     );
 
   return (
@@ -1917,7 +1957,7 @@ function gerarIdDDS(data) {
     '-' +
     String(
       aleatorio
-    ).padStart(3, '0')
+    ).padStart(4, '0')
   );
 }
 
@@ -2037,7 +2077,7 @@ function obterDDS(idDDS) {
   }
 
   var colCount = sheet.getLastColumn();
-  var numCols = Math.max(12, colCount);
+  var numCols = Math.max(17, colCount);
 
   var dados =
     sheet
@@ -2123,6 +2163,9 @@ function obterDDS(idDDS) {
         encarregadoNome:
           numCols >= 14 ? String(dados[i][13] || '').trim() : '',
 
+        carteira:
+          numCols >= 17 ? normalizarCarteira(dados[i][16]) : '',
+
         assinaturaEncarregado:
           obterAssinaturaEncarregado(idDDSStr)
       };
@@ -2171,7 +2214,7 @@ function listarDDS() {
   }
 
   var colCount = sheet.getLastColumn();
-  var numCols = Math.max(12, colCount);
+  var numCols = Math.max(17, colCount);
 
   var dados =
     sheet
@@ -2318,6 +2361,9 @@ function listarDDS() {
       encarregadoNome:
         numCols >= 14 ? String(dados[i][13] || '').trim() : '',
 
+      carteira:
+        numCols >= 17 ? normalizarCarteira(dados[i][16]) : '',
+
       horarioFinalizacao:
         horarioFin,
 
@@ -2378,7 +2424,7 @@ function obterStatusGeral() {
     diaSemana: diaSemana,
     diaSemanaNumero: agora.getDay(),
     timestamp: agora.getTime(),
-    responsavelPadrao: 'Engenharia / SESMT'
+    responsavelPadrao: obterResponsavelSHEValor() || 'Engenharia / SESMT'
   };
 }
 
@@ -2985,7 +3031,7 @@ function registrarParticipante(
  * SALVAR DDS COMPLETO (FLUXO CONSOLIDADO EM LOTE)
  * ============================================================ */
 
-function salvarDDSCompleto(dados) {
+function salvarDDSCompleto(dados, sessao) {
   var execId = 'EXEC-' + new Date().getTime() + '-' + Math.random().toString(36).substring(2, 8).toUpperCase();
   var tInicio = new Date().getTime();
   
@@ -3005,18 +3051,18 @@ function salvarDDSCompleto(dados) {
   // 1. Criar ou Atualizar DDS
   var ddsObj = null;
   if (!idDDS) {
-    ddsObj = criarDDS(dados);
+    ddsObj = criarDDS(dados, sessao);
     idDDS = ddsObj ? (ddsObj.idDDS || ddsObj.id) : '';
   } else {
-    ddsObj = atualizarDDS(dados);
+    ddsObj = atualizarDDS(dados, sessao);
   }
 
   var tDDS = new Date().getTime();
 
-  // 2. Registrar Assinatura do Encarregado se fornecida
-  var encarregadoId = String(dados.encarregadoId || (ddsObj ? ddsObj.encarregadoId : '') || '').trim();
+  // 2. Registrar Assinatura do Responsável pelo DDS (Encarregado) se fornecida
+  var encarregadoId = String(dados.encarregadoId || (ddsObj ? ddsObj.encarregadoId : '') || 'RESPONSAVEL_DDS').trim();
   var assEncarregado = String(dados.assinaturaEncarregado || '').trim();
-  if (idDDS && encarregadoId && assEncarregado) {
+  if (idDDS && assEncarregado) {
     try {
       registrarAssinatura(idDDS, encarregadoId, assEncarregado, 'ENCARREGADO');
     } catch (errEnc) {
@@ -3925,10 +3971,13 @@ function registrarAssinatura(
   validarDDSNaoFinalizado(idDDS);
 
   if (!idFuncionario) {
-
-    throw new Error(
-      'ID_FUNCIONARIO não informado.'
-    );
+    if (tipo === 'ENCARREGADO') {
+      idFuncionario = 'RESPONSAVEL_DDS';
+    } else {
+      throw new Error(
+        'ID_FUNCIONARIO não informado.'
+      );
+    }
   }
 
   if (!arquivo) {
@@ -3973,28 +4022,31 @@ function registrarAssinatura(
 
 
   /* ----------------------------------------------------------
-   * VERIFICA FUNCIONÁRIO
+   * VERIFICA FUNCIONÁRIO (obrigatório apenas para PARTICIPANTE)
+   * Responsável pelo DDS pode ser preenchido manualmente sem vínculo com cadastro de funcionários
    * ---------------------------------------------------------- */
 
-  var funcionario =
-    obterFuncionario(
-      idFuncionario
-    );
+  if (tipo !== 'ENCARREGADO') {
+    var funcionario =
+      obterFuncionario(
+        idFuncionario
+      );
 
-  if (!funcionario) {
+    if (!funcionario) {
 
-    throw new Error(
-      'Funcionário não encontrado: ' +
-      idFuncionario
-    );
-  }
+      throw new Error(
+        'Funcionário não encontrado: ' +
+        idFuncionario
+      );
+    }
 
-  if (!funcionario.ativo) {
+    if (!funcionario.ativo) {
 
-    throw new Error(
-      'Funcionário inativo: ' +
-      funcionario.nome
-    );
+      throw new Error(
+        'Funcionário inativo: ' +
+        funcionario.nome
+      );
+    }
   }
 
 
@@ -5073,7 +5125,7 @@ function obterDadosSemanaPDF(semanaId, ddsIds) {
       garantirSchemaDDS(sheetDDS);
       var lastRowDDS = sheetDDS.getLastRow();
       var colCountDDS = sheetDDS.getLastColumn();
-      var numColsDDS = Math.max(14, colCountDDS);
+      var numColsDDS = Math.max(17, colCountDDS);
       var dadosDDS = sheetDDS.getRange(2, 1, lastRowDDS - 1, numColsDDS).getValues();
 
       for (var d = 0; d < dadosDDS.length; d++) {
@@ -5111,6 +5163,7 @@ function obterDadosSemanaPDF(semanaId, ddsIds) {
             dataCriacao: dadosDDS[d][11],
             encarregadoId: encId,
             encarregadoNome: numColsDDS >= 14 ? String(dadosDDS[d][13] || '').trim() : '',
+            carteira: numColsDDS >= 17 ? normalizarCarteira(dadosDDS[d][16]) : '',
             assinaturaEncarregado: assEnc,
             participantes: []
           });
@@ -5551,7 +5604,20 @@ function garantirSchemaDDS(sheet) {
     sheet.getRange(1, 16).setFontWeight('bold');
     sheet.getRange(1, 16).setHorizontalAlignment('center');
   }
+  if (headersUpper.indexOf('CARTEIRA') === -1) {
+    sheet.getRange(1, 17).setValue('CARTEIRA');
+    sheet.getRange(1, 17).setFontWeight('bold');
+    sheet.getRange(1, 17).setHorizontalAlignment('center');
+  }
   SpreadsheetApp.flush();
+}
+
+function normalizarCarteira(val) {
+  if (val === undefined || val === null) return '';
+  var limpo = String(val).replace(/\s+/g, ' ').trim().toLowerCase();
+  if (limpo === 'carteira maior') return 'Carteira Maior';
+  if (limpo === 'carteira menor') return 'Carteira Menor';
+  return '';
 }
 
 /**
@@ -5624,7 +5690,7 @@ function obterAssinaturaEncarregado(idDDS) {
   return '';
 }
 
-function atualizarDDS(dados) {
+function atualizarDDS(dados, sessao) {
   dados = dados || {};
   var idDDS = String(dados.idDDS || '').trim();
   if (!idDDS) {
@@ -5646,7 +5712,7 @@ function atualizarDDS(dados) {
   }
   
   var colCount = sheet.getLastColumn();
-  var numCols = Math.max(14, colCount);
+  var numCols = Math.max(17, colCount);
   
   var range = sheet.getRange(2, 1, ultimaLinha - 1, numCols);
   var valores = range.getValues();
@@ -5666,6 +5732,7 @@ function atualizarDDS(dados) {
       var obsAntigo = String(valores[i][9] || '').trim();
       var encarregadoIdAntigo = numCols >= 13 ? String(valores[i][12] || '').trim() : '';
       var encarregadoNomeAntigo = numCols >= 14 ? String(valores[i][13] || '').trim() : '';
+      var carteiraAntiga = numCols >= 17 ? normalizarCarteira(valores[i][16]) : '';
       
       var camposRecebidos = [];
       var camposNaoRecebidos = [];
@@ -5711,17 +5778,35 @@ function atualizarDDS(dados) {
         camposNaoRecebidos.push('local');
       }
 
-      // 4. RESPONSÁVEL
+      // 4. RESPONSÁVEL SHE (somente perfil ADMIN pode alterar; demais usuários mantêm o valor oficial)
       var novoResp = respAntigo;
-      if (dados.responsavel !== undefined) {
-        camposRecebidos.push('responsavel');
-        novoResp = String(dados.responsavel || '').trim();
-        if (novoResp !== respAntigo) {
-          camposAlterados.push('responsavel');
-          sheet.getRange(linhaDesejada, 9).setValue(novoResp);
+      var isAdminAtualizar = sessao && String(sessao.perfil || '').toUpperCase() === 'ADMIN';
+      if (isAdminAtualizar) {
+        if (dados.responsavel !== undefined) {
+          camposRecebidos.push('responsavel');
+          novoResp = String(dados.responsavel || '').trim();
+          if (novoResp && novoResp !== respAntigo) {
+            camposAlterados.push('responsavel');
+            sheet.getRange(linhaDesejada, 9).setValue(novoResp);
+          } else if (!novoResp) {
+            novoResp = respAntigo;
+          }
+        } else {
+          camposNaoRecebidos.push('responsavel');
         }
       } else {
-        camposNaoRecebidos.push('responsavel');
+        if (dados.responsavel !== undefined) {
+          camposRecebidos.push('responsavel');
+          // Não-ADMIN não pode substituir o Responsável SHE de um DDS; mantém o valor gravado ou oficial
+          var respOficial = respAntigo || obterResponsavelSHEValor() || 'Engenharia / SESMT';
+          if (respOficial !== respAntigo) {
+            novoResp = respOficial;
+            camposAlterados.push('responsavel');
+            sheet.getRange(linhaDesejada, 9).setValue(novoResp);
+          }
+        } else {
+          camposNaoRecebidos.push('responsavel');
+        }
       }
 
       // 5. OBSERVAÇÕES
@@ -5776,6 +5861,22 @@ function atualizarDDS(dados) {
         camposNaoRecebidos.push('encarregadoNome');
       }
 
+      // 8. CARTEIRA (Carteira Maior ou Carteira Menor)
+      var novaCarteira = carteiraAntiga;
+      if (dados.carteira !== undefined) {
+        camposRecebidos.push('carteira');
+        novaCarteira = normalizarCarteira(dados.carteira);
+        if (!novaCarteira) {
+          throw new Error('Selecione a carteira do DDPS (Carteira Maior ou Carteira Menor).');
+        }
+        if (novaCarteira !== carteiraAntiga) {
+          camposAlterados.push('carteira');
+          sheet.getRange(linhaDesejada, 17).setValue(novaCarteira);
+        }
+      } else {
+        camposNaoRecebidos.push('carteira');
+      }
+
       Logger.log('[ATUALIZAR DDS]');
       Logger.log('ID_DDS=' + idDDS);
       Logger.log('CAMPOS RECEBIDOS=' + camposRecebidos.join(', '));
@@ -5797,10 +5898,10 @@ function atualizarDDS(dados) {
       Logger.log('NOME_ENCARREGADO=' + novoEncarregadoNome);
       Logger.log('STATUS=' + status);
       
-      // Se for fornecida uma nova assinatura do encarregado, registra ela
-      if (dados.assinaturaEncarregado && novoEncarregadoId) {
+      // Se for fornecida uma nova assinatura do responsável/encarregado, registra ela mesmo sem encarregadoId
+      if (dados.assinaturaEncarregado) {
         try {
-          registrarAssinatura(idDDS, novoEncarregadoId, dados.assinaturaEncarregado, 'ENCARREGADO');
+          registrarAssinatura(idDDS, novoEncarregadoId || 'RESPONSAVEL_DDS', dados.assinaturaEncarregado, 'ENCARREGADO');
         } catch (errAss) {
           Logger.log('Erro ao atualizar assinatura do encarregado na edicao: ' + errAss.message);
         }
@@ -5816,6 +5917,7 @@ function atualizarDDS(dados) {
         observacoes: novoObs,
         encarregadoId: novoEncarregadoId,
         encarregadoNome: novoEncarregadoNome,
+        carteira: novaCarteira,
         mensagem: 'DDS atualizado com sucesso.'
       };
     }
@@ -5991,8 +6093,11 @@ function exigirAutenticacao(token) {
 
 function exigirPerfil(token, perfilExigido) {
   var sessao = exigirAutenticacao(token);
-  var perfis = Array.isArray(perfilExigido) ? perfilExigido : [perfilExigido];
-  if (perfis.indexOf(sessao.perfil) === -1) {
+  var perfis = (Array.isArray(perfilExigido) ? perfilExigido : [perfilExigido]).map(function(p) {
+    return String(p || '').trim().toUpperCase();
+  });
+  var perfilAtual = String(sessao.perfil || '').trim().toUpperCase();
+  if (perfis.indexOf(perfilAtual) === -1) {
     throw new Error('Acesso não autorizado para o perfil do usuário.');
   }
   return sessao;
@@ -6823,4 +6928,108 @@ function obterRascunhoDDS() {
   }
 
   return { sucesso: true, rascunho: rascunhoStr };
+}
+
+/* ============================================================
+ * CONFIGURAÇÃO GLOBAL — RESPONSÁVEL SHE PELO DDS (EXCLUSIVO ADM)
+ * ============================================================ */
+
+function obterConfigValor(chave) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(DDPS_ABAS.CONFIG);
+  if (!sheet || sheet.getLastRow() < 2) {
+    return '';
+  }
+  var dados = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+  for (var i = 0; i < dados.length; i++) {
+    if (String(dados[i][0] || '').trim() === chave) {
+      return String(dados[i][1] || '').trim();
+    }
+  }
+  return '';
+}
+
+function definirConfigValor(chave, valor) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(DDPS_ABAS.CONFIG);
+  if (!sheet) {
+    sheet = ss.insertSheet(DDPS_ABAS.CONFIG);
+    sheet.appendRow(['CONFIGURACAO', 'VALOR']);
+  }
+  var lastRow = sheet.getLastRow();
+  var linhaEncontrada = -1;
+  if (lastRow >= 2) {
+    var chaves = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < chaves.length; i++) {
+      if (String(chaves[i][0] || '').trim() === chave) {
+        linhaEncontrada = i + 2;
+        break;
+      }
+    }
+  }
+  if (linhaEncontrada !== -1) {
+    sheet.getRange(linhaEncontrada, 2).setValue(valor);
+  } else {
+    sheet.appendRow([chave, valor]);
+  }
+}
+
+function obterResponsavelSHEValor() {
+  try {
+    return obterConfigValor('RESPONSAVEL_SHE_PADRAO');
+  } catch (err) {
+    Logger.log('Erro ao ler RESPONSAVEL_SHE_PADRAO: ' + err.message);
+    return '';
+  }
+}
+
+function obterResponsavelSHE() {
+  var nome = obterResponsavelSHEValor() || 'Engenharia / SESMT';
+  var atualizadoEm = '';
+  var atualizadoPor = '';
+  try {
+    atualizadoEm = obterConfigValor('RESPONSAVEL_SHE_ATUALIZADO_EM');
+    atualizadoPor = obterConfigValor('RESPONSAVEL_SHE_ATUALIZADO_POR');
+  } catch (errMeta) {}
+
+  return {
+    sucesso: true,
+    responsavelSHE: nome,
+    responsavelPadrao: nome,
+    atualizadoEm: atualizadoEm,
+    atualizadoPor: atualizadoPor
+  };
+}
+
+function definirResponsavelSHE(token, nome) {
+  // Controle estrito de perfil no backend: apenas ADMIN pode alterar
+  var sessao = exigirPerfil(token, 'ADMIN');
+
+  var nomeLimpo = String(nome || '').replace(/\s+/g, ' ').trim();
+  if (!nomeLimpo) {
+    throw new Error('Informe o nome do Responsável SHE pelo DDS.');
+  }
+  if (nomeLimpo.length > 150) {
+    throw new Error('O nome do Responsável SHE deve ter no máximo 150 caracteres.');
+  }
+
+  var tz = Session.getScriptTimeZone() || 'America/Sao_Paulo';
+  var agoraFmt = Utilities.formatDate(new Date(), tz, 'dd/MM/yyyy HH:mm:ss');
+  var autor = String(sessao.nome || sessao.usuario || 'ADMIN').trim();
+
+  definirConfigValor('RESPONSAVEL_SHE_PADRAO', nomeLimpo);
+  definirConfigValor('RESPONSAVEL_SHE_ATUALIZADO_EM', agoraFmt);
+  definirConfigValor('RESPONSAVEL_SHE_ATUALIZADO_POR', autor);
+  SpreadsheetApp.flush();
+
+  Logger.log('[CONFIG SHE] Responsável SHE atualizado para "' + nomeLimpo + '" por "' + autor + '" em ' + agoraFmt);
+
+  return {
+    sucesso: true,
+    responsavelSHE: nomeLimpo,
+    responsavelPadrao: nomeLimpo,
+    atualizadoEm: agoraFmt,
+    atualizadoPor: autor,
+    mensagem: 'Responsável SHE pelo DDS atualizado com sucesso.'
+  };
 }

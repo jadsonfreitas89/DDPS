@@ -245,6 +245,27 @@ async function startServer() {
       if (!bodyData.acao && bodyData.action) bodyData.acao = bodyData.action;
       if (!bodyData.action && bodyData.acao) bodyData.action = bodyData.acao;
 
+      // 6.0 Validação preliminar de segurança e entrada para configuração exclusiva do ADM
+      const actionKey = String(bodyData.acao || bodyData.action || '').trim();
+      if (actionKey === 'definirResponsavelSHE') {
+        const authToken = String(bodyData.token || req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+        if (!authToken) {
+          return res.status(401).json({
+            sucesso: false,
+            erro: 'Autenticação necessária. Faça login como Administrador.'
+          });
+        }
+        const nomeSHE = String(bodyData.responsavelSHE || bodyData.responsavel || bodyData.nome || '').replace(/\s+/g, ' ').trim();
+        if (!nomeSHE || nomeSHE.length > 150) {
+          return res.status(400).json({
+            sucesso: false,
+            erro: 'Informe um nome válido para o Responsável SHE pelo DDS (até 150 caracteres).'
+          });
+        }
+        bodyData.token = authToken;
+        bodyData.responsavelSHE = nomeSHE;
+      }
+
       // 6.1 Idempotência para operações de sincronização repetidas
       const syncOperationId = String(
         req.headers['x-sync-operation-id'] || bodyData.syncOperationId || ''
@@ -376,7 +397,8 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: false
+        hmr: false,
+        ws: false
       },
       appType: 'spa'
     });

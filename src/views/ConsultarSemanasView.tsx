@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { Calendar, ArrowLeft, FileDown, Eye, CheckCircle2, Clock, MapPin, User, ChevronRight, HardHat, FileText } from 'lucide-react';
-import { DDPSStatus, DDS } from '../types';
+import { DDPSStatus, DDS, CarteiraDDPS } from '../types';
 import { Button } from '../components/Button';
+import { CarteiraPDFModal } from '../components/CarteiraPDFModal';
 import { agruparSemanas, SemanaGroup } from '../utils/weekUtils';
-import { gerarPDFSemanalDDPS } from '../utils/pdfGenerator';
+import { gerarPDFIndividualDDPS, gerarPDFSemanalDDPS } from '../utils/pdfGenerator';
+import { contarPorCarteira, getCarteiraBadgeClasses, normalizarCarteira } from '../utils/carteiraUtils';
 import { formatarDataHora } from '../utils/dateFormatter';
 
 interface ConsultarSemanasViewProps {
@@ -20,33 +22,74 @@ export const ConsultarSemanasView: React.FC<ConsultarSemanasViewProps> = ({
   onBack
 }) => {
   const [generatingPdfForSemanaId, setGeneratingPdfForSemanaId] = useState<string | null>(null);
+  const [generatingPdfForDDSId, setGeneratingPdfForDDSId] = useState<string | null>(null);
   const [selectedSemana, setSelectedSemana] = useState<SemanaGroup | null>(null);
+  const [pdfModalTarget, setPdfModalTarget] = useState<
+    | { mode: 'semana'; semana: SemanaGroup }
+    | { mode: 'individual'; item: DDS }
+    | null
+  >(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   const semanas = agruparSemanas(allDDS);
 
-  const handleGerarPDFSemana = async (semana: SemanaGroup, e: React.MouseEvent) => {
+  const handleGerarPDFSemana = (semana: SemanaGroup, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (generatingPdfForSemanaId) return;
+    if (generatingPdfForSemanaId || generatingPdfForDDSId) return;
+    setPdfError(null);
+    setPdfModalTarget({ mode: 'semana', semana });
+  };
 
-    setGeneratingPdfForSemanaId(semana.semanaId);
+  const handleGerarPDFIndividual = (item: DDS, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (generatingPdfForDDSId || generatingPdfForSemanaId) return;
+    setPdfError(null);
+    setPdfModalTarget({ mode: 'individual', item });
+  };
+
+  const handleConfirmarPDFModal = async (carteira: CarteiraDDPS) => {
+    if (!pdfModalTarget) return;
+    setPdfError(null);
+
+    if (pdfModalTarget.mode === 'semana') {
+      const semana = pdfModalTarget.semana;
+      setGeneratingPdfForSemanaId(semana.semanaId);
+      try {
+        // Monta status temporário adaptado à semana selecionada sem alterar a semana operacional do app
+        const statusContexto: DDPSStatus = {
+          semana: semana.semanaNum,
+          data: semana.dataInicioStr,
+          horario: status?.horario || '08:00',
+          dataHora: `${semana.dataInicioStr} 08:00`,
+          diaSemana: 'DOMINGO',
+          diaSemanaNumero: 0,
+          timestamp: Date.now(),
+          responsavelPadrao: status?.responsavelPadrao || 'Engenharia / SESMT'
+        };
+
+        await gerarPDFSemanalDDPS(statusContexto, semana.ddsList, carteira);
+        setPdfModalTarget(null);
+      } catch (err: any) {
+        console.error('Erro ao gerar PDF da semana selecionada:', err);
+        setPdfError(err?.message || 'Erro ao gerar PDF da semana.');
+        setPdfModalTarget(null);
+      } finally {
+        setGeneratingPdfForSemanaId(null);
+      }
+      return;
+    }
+
+    const item = pdfModalTarget.item;
+    setGeneratingPdfForDDSId(item.idDDS);
     try {
-      // Monta status temporário adaptado à semana selecionada sem alterar a semana operacional do app
-      const statusContexto: DDPSStatus = {
-        semana: semana.semanaNum,
-        data: semana.dataInicioStr,
-        horario: status?.horario || '08:00',
-        dataHora: `${semana.dataInicioStr} 08:00`,
-        diaSemana: 'DOMINGO',
-        diaSemanaNumero: 0,
-        timestamp: Date.now(),
-        responsavelPadrao: status?.responsavelPadrao || 'Engenharia / SESMT'
-      };
-
-      await gerarPDFSemanalDDPS(statusContexto, semana.ddsList);
-    } catch (err) {
-      console.error('Erro ao gerar PDF da semana selecionada:', err);
+      await gerarPDFIndividualDDPS(status, item, carteira);
+      setPdfModalTarget(null);
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF individual:', err);
+      setPdfError(err?.message || 'Erro ao gerar PDF individual.');
+      setPdfModalTarget(null);
     } finally {
-      setGeneratingPdfForSemanaId(null);
+      setGeneratingPdfForDDSId(null);
     }
   };
 
@@ -71,6 +114,12 @@ export const ConsultarSemanasView: React.FC<ConsultarSemanasViewProps> = ({
           </div>
         </div>
       </div>
+
+      {pdfError && (
+        <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+          {pdfError}
+        </div>
+      )}
 
       {/* Visualização Detalhada da Semana Selecionada ou Lista de Semanas */}
       {selectedSemana ? (
@@ -123,17 +172,27 @@ export const ConsultarSemanasView: React.FC<ConsultarSemanasViewProps> = ({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {selectedSemana.ddsList.map((item) => (
+                {selectedSemana.ddsList.map((item, idx) => (
                   <div
-                    key={item.idDDS || item.data}
+                    key={item.idDDS || `${item.data}-${idx}`}
                     onClick={() => onSelectDDS(item)}
                     className="p-5 rounded-2xl border border-gray-200 hover:border-yellow-500 hover:shadow-md transition-all cursor-pointer bg-gray-50/50 hover:bg-white flex flex-col justify-between gap-4"
                   >
                     <div>
-                      <div className="flex items-center justify-between gap-2 mb-2">
-                        <span className="text-xs font-extrabold text-yellow-700 uppercase tracking-wider bg-yellow-100/80 px-2.5 py-1 rounded-lg border border-yellow-200">
-                          {item.diaSemana || 'DDS'}
-                        </span>
+                      <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-extrabold text-yellow-700 uppercase tracking-wider bg-yellow-100/80 px-2.5 py-1 rounded-lg border border-yellow-200">
+                            {item.diaSemana || 'DDS'}
+                          </span>
+                          <span className="text-[10px] font-mono font-bold text-gray-600 bg-gray-100 px-2 py-0.5 rounded border border-gray-200">
+                            {item.idDDS}
+                          </span>
+                          {normalizarCarteira(item.carteira) && (
+                            <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md ${getCarteiraBadgeClasses(item.carteira)}`}>
+                              {normalizarCarteira(item.carteira)}
+                            </span>
+                          )}
+                        </div>
                         <span className="text-xs font-medium text-gray-500">
                           {formatarDataHora(item.data, item.horario)}
                         </span>
@@ -143,24 +202,41 @@ export const ConsultarSemanasView: React.FC<ConsultarSemanasViewProps> = ({
                       </h5>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-xs text-gray-600 pt-3 border-t border-gray-100">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-gray-600 pt-3 border-t border-gray-100">
                       <div className="flex items-center gap-1.5 line-clamp-1">
                         <MapPin className="w-3.5 h-3.5 text-gray-400 shrink-0" />
                         <span className="truncate">{item.local || 'Local N/I'}</span>
                       </div>
                       <div className="flex items-center gap-1.5 line-clamp-1">
                         <User className="w-3.5 h-3.5 text-gray-400 shrink-0" />
-                        <span className="truncate">{item.responsavel || 'Resp. N/I'}</span>
+                        <span className="truncate" title="Responsável SHE">{item.responsavel || 'Resp. SHE N/I'}</span>
                       </div>
+                      {item.encarregadoNome && (
+                        <div className="flex items-center gap-1.5 line-clamp-1 sm:col-span-2 text-gray-700 font-medium">
+                          <HardHat className="w-3.5 h-3.5 text-yellow-600 shrink-0" />
+                          <span className="truncate">Responsável pelo DDS: {item.encarregadoNome}</span>
+                        </div>
+                      )}
                     </div>
 
-                    <div className="flex items-center justify-between pt-1">
+                    <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
                       <span className="text-[11px] text-gray-500 font-semibold">
                         {item.participantesQtd || item.participantes?.length || 0} participante(s)
                       </span>
-                      <span className="text-xs font-bold text-yellow-600 flex items-center gap-1">
-                        Ver Detalhes <ChevronRight className="w-4 h-4" />
-                      </span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={generatingPdfForDDSId === item.idDDS}
+                          onClick={(e) => handleGerarPDFIndividual(item, e)}
+                          className="text-[11px] font-bold text-gray-800 bg-yellow-100 hover:bg-yellow-200 border border-yellow-300 px-2.5 py-1 rounded-lg flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <FileDown className="w-3.5 h-3.5 text-yellow-700" />
+                          {generatingPdfForDDSId === item.idDDS ? 'Gerando...' : 'PDF Individual'}
+                        </button>
+                        <span className="text-xs font-bold text-yellow-600 flex items-center gap-1">
+                          Detalhes <ChevronRight className="w-4 h-4" />
+                        </span>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -237,6 +313,23 @@ export const ConsultarSemanasView: React.FC<ConsultarSemanasViewProps> = ({
           ))}
         </div>
       )}
+
+      <CarteiraPDFModal
+        isOpen={Boolean(pdfModalTarget)}
+        title={pdfModalTarget?.mode === 'individual' ? 'PDF Individual do DDPS' : 'PDF Semanal de DDPS'}
+        description={
+          pdfModalTarget?.mode === 'individual'
+            ? normalizarCarteira(pdfModalTarget.item.carteira)
+              ? `Confirme a carteira do registro ${pdfModalTarget.item.idDDS} para gerar o PDF sem misturar informações.`
+              : `Este registro antigo (${pdfModalTarget.item.idDDS}) não possui carteira salva. Selecione obrigatoriamente a carteira para emitir o PDF.`
+            : 'Selecione obrigatoriamente a carteira para gerar a folha semanal sem misturar os registros.'
+        }
+        counts={pdfModalTarget?.mode === 'semana' ? contarPorCarteira(pdfModalTarget.semana.ddsList) : undefined}
+        lockedCarteira={pdfModalTarget?.mode === 'individual' ? normalizarCarteira(pdfModalTarget.item.carteira) : ''}
+        isLoading={Boolean(generatingPdfForSemanaId || generatingPdfForDDSId)}
+        onConfirm={handleConfirmarPDFModal}
+        onCancel={() => setPdfModalTarget(null)}
+      />
     </div>
   );
 };

@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { Plus, CheckCircle2, RefreshCw, FileDown, Calendar, FileText, WifiOff, CloudUpload, AlertTriangle } from 'lucide-react';
-import { DDPSStatus, DDS } from '../types';
+import { DDPSStatus, DDS, CarteiraDDPS } from '../types';
 import { Button } from '../components/Button';
 import { DDSWeekCard } from '../components/DDSWeekCard';
+import { CarteiraPDFModal } from '../components/CarteiraPDFModal';
 import { gerarPDFSemanalDDPS } from '../utils/pdfGenerator';
+import { contarPorCarteira } from '../utils/carteiraUtils';
 import { getIntervaloSemanaTexto, getSemanaNumero } from '../utils/weekUtils';
 import { useSyncState } from '../hooks/useSyncState';
 
@@ -61,26 +63,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const { syncState, syncNow } = useSyncState();
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [showCarteiraModal, setShowCarteiraModal] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   const hoje = new Date();
   const intervaloAtualTexto = getIntervaloSemanaTexto(hoje);
   const semanaAtualNumero = status?.semana || getSemanaNumero(hoje);
 
-  const handleGerarPDF = async () => {
+  const countsCarteiraSemana = contarPorCarteira(ddsSemana);
+
+  const handleConfirmarPDFSemanal = async (carteira: CarteiraDDPS) => {
     if (isGeneratingPdf) return;
     setIsGeneratingPdf(true);
+    setPdfError(null);
     try {
-      await gerarPDFSemanalDDPS(status, ddsSemana);
-    } catch (err) {
+      await gerarPDFSemanalDDPS(status, ddsSemana, carteira);
+      setShowCarteiraModal(false);
+    } catch (err: any) {
       console.error('Erro ao gerar PDF semanal:', err);
+      setPdfError(err?.message || 'Não foi possível gerar o PDF semanal.');
+      setShowCarteiraModal(false);
     } finally {
       setIsGeneratingPdf(false);
     }
   };
 
-  // Mapeia DDS para cada dia da semana (Domingo a Sábado)
+  // Mapeia TODOS os DDS de cada dia da semana (Domingo a Sábado) — permite 2 ou mais DDPS no mesmo dia
   const diasComDDS = DIAS_DA_SEMANA.map((dia) => {
-    const ddsEncontrado = ddsSemana.find((d) => {
+    const ddsDoDia = ddsSemana.filter((d) => {
       if (d.diaSemanaNumero !== undefined && d.diaSemanaNumero !== null && !isNaN(Number(d.diaSemanaNumero))) {
         const num = Number(d.diaSemanaNumero);
         if (num === dia.numero || (dia.numero === 0 && num === 7)) {
@@ -98,11 +108,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
       if (d.data) {
         try {
-          const dt = new Date(d.data);
-          if (!isNaN(dt.getTime())) {
-            const dayNum = dt.getUTCDay();
-            if (dayNum === dia.numero) {
+          const dataStr = String(d.data).trim();
+          const brMatch = dataStr.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+          if (brMatch) {
+            const dtBr = new Date(Number(brMatch[3]), Number(brMatch[2]) - 1, Number(brMatch[1]));
+            if (!isNaN(dtBr.getTime()) && dtBr.getDay() === dia.numero) {
               return true;
+            }
+          } else {
+            const dt = new Date(dataStr);
+            if (!isNaN(dt.getTime())) {
+              const dayNum = dt.getUTCDay();
+              if (dayNum === dia.numero) {
+                return true;
+              }
             }
           }
         } catch {
@@ -121,16 +140,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
     return {
       ...dia,
-      dds: ddsEncontrado,
+      dds: ddsDoDia[0],
+      ddsList: ddsDoDia,
       isToday
     };
   });
 
-  const ddsHoje = diasComDDS.find((d) => d.isToday)?.dds;
-  const hojeConcluido = Boolean(ddsHoje && isStatusConcluido(ddsHoje.status));
+  const ddsHojeList = (diasComDDS.find((d) => d.isToday)?.ddsList || []).filter((d) => isStatusConcluido(d.status));
+  const hojeConcluido = ddsHojeList.length > 0;
 
   const ddsRealizadosTotal = ddsSemana.filter(
     (d) => isStatusConcluido(d.status)
+  ).length;
+  const diasConcluidosTotal = diasComDDS.filter(
+    (d) => d.ddsList.some((item) => isStatusConcluido(item.status))
   ).length;
 
   const responsavelNome = status?.responsavelPadrao || 'Engenharia / SESMT';
@@ -247,7 +270,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     Concluído
                   </h2>
                   <p className="text-sm text-gray-500 mt-2">
-                    DDS de hoje realizado com sucesso e presenças coletadas.
+                    {ddsHojeList.length === 1
+                      ? '1 DDPS realizado hoje com presenças coletadas. Você pode registrar outro se necessário.'
+                      : `${ddsHojeList.length} DDPS realizados hoje com presenças coletadas.`}
                   </p>
                 </div>
               ) : (
@@ -284,7 +309,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <div className="flex flex-col gap-3.5">
               <div className="flex justify-between items-center p-3 bg-gray-50 rounded-2xl border border-gray-100">
                 <div className="min-w-0 pr-2">
-                  <p className="text-xs text-gray-500 font-medium">Responsável</p>
+                  <p className="text-xs text-gray-500 font-medium">Responsável SHE</p>
                   <p className="font-bold text-[#1A1C1E] text-sm sm:text-base truncate">
                     {responsavelNome}
                   </p>
@@ -296,9 +321,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
               <div className="flex justify-between items-center p-3 bg-gray-50 rounded-2xl border border-gray-100">
                 <div>
-                  <p className="text-xs text-gray-500 font-medium">DDS na Semana</p>
+                  <p className="text-xs text-gray-500 font-medium">DDPS na Semana</p>
                   <p className="font-bold text-2xl text-[#1A1C1E]">
-                    {ddsRealizadosTotal} <span className="text-xs font-semibold text-gray-400">/ 7 dias</span>
+                    {ddsRealizadosTotal} <span className="text-xs font-semibold text-gray-400">({diasConcluidosTotal}/7 dias)</span>
                   </p>
                 </div>
                 <div className="w-10 h-10 rounded-full bg-yellow-100 text-yellow-700 flex items-center justify-center">
@@ -313,12 +338,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   size="md"
                   fullWidth
                   disabled={isGeneratingPdf}
-                  onClick={handleGerarPDF}
+                  onClick={() => {
+                    setPdfError(null);
+                    setShowCarteiraModal(true);
+                  }}
                   leftIcon={<FileDown className={`w-4 h-4 ${isGeneratingPdf ? 'animate-bounce text-yellow-600' : 'text-yellow-600'}`} />}
                   className="py-2.5 text-xs font-bold uppercase tracking-wider border-gray-300 hover:border-yellow-500 hover:bg-yellow-50/50"
                 >
                   {isGeneratingPdf ? 'GERANDO PDF...' : 'FOLHA SEMANAL (PDF)'}
                 </Button>
+                {pdfError && (
+                  <p className="text-[11px] font-medium text-red-600 leading-snug">
+                    {pdfError}
+                  </p>
+                )}
 
                 <Button
                   type="button"
@@ -384,6 +417,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 diaNome={item.nome}
                 diaNumero={item.numero}
                 dds={item.dds}
+                ddsList={item.ddsList}
                 isToday={item.isToday}
                 onViewDDS={onViewDDS}
                 onNovoDDSDesteDia={onNovoDDS}
@@ -410,6 +444,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </span>
         </div>
       </footer>
+
+      <CarteiraPDFModal
+        isOpen={showCarteiraModal}
+        title="Folha Semanal (PDF)"
+        description="Selecione obrigatoriamente a carteira para gerar a folha semanal sem misturar os registros."
+        counts={countsCarteiraSemana}
+        isLoading={isGeneratingPdf}
+        onConfirm={handleConfirmarPDFSemanal}
+        onCancel={() => setShowCarteiraModal(false)}
+      />
     </div>
   );
 };

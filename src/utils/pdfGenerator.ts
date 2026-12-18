@@ -1,10 +1,11 @@
 import jsPDF from 'jspdf';
-import { DDPSStatus, DDS, Participante } from '../types';
+import { DDPSStatus, DDS, Participante, CarteiraDDPS } from '../types';
 import { api } from '../services/api';
 import { formatarDataApenas, formatarHoraApenas } from './dateFormatter';
 import { getSundayOfWeek, getSemanaId, getSemanaNumero, pertenceASemana } from './weekUtils';
 import { sanitizeMotivoAusencia } from './absenceUtils';
 import { formatarHorarioExibicao } from './durationUtils';
+import { filtrarDDSPorCarteira, normalizarCarteira, slugCarteira } from './carteiraUtils';
 
 export interface DiaSemanaConfig {
   nome: string;
@@ -479,15 +480,66 @@ function drawEmociogramaIcon(
  */
 export async function gerarPDFSemanalDDPS(
   status: DDPSStatus | null,
-  ddsSemana: DDS[]
+  ddsSemana: DDS[],
+  carteira: CarteiraDDPS
 ): Promise<void> {
+  const carteiraNorm = normalizarCarteira(carteira);
+  if (!carteiraNorm) {
+    throw new Error('Selecione obrigatoriamente a carteira (Carteira Maior ou Carteira Menor) antes de gerar o PDF.');
+  }
+
+  const ddsSemanaCarteira = filtrarDDSPorCarteira(ddsSemana, carteiraNorm);
+  if (ddsSemanaCarteira.length === 0) {
+    throw new Error(`Nenhum DDPS encontrado para ${carteiraNorm} neste período.`);
+  }
+
   const t0 = performance.now();
-  console.log('[PERF PDF] T0: Início da geração do PDF');
+  console.log('[PERF PDF] T0: Início da geração do PDF - Carteira:', carteiraNorm);
 
-  const { diasMapeados, participantesAcumulados } = await carregarDadosSemanaAcumulados(ddsSemana);
+  // Agrupa múltiplos DDPS do mesmo dia em rodadas (páginas) separadas para nunca descartar registros
+  const obterIndiceDia = (d: DDS): number => {
+    if (d.diaSemanaNumero !== undefined && d.diaSemanaNumero !== null && !isNaN(Number(d.diaSemanaNumero))) {
+      const n = Number(d.diaSemanaNumero);
+      return n === 7 ? 0 : n;
+    }
+    if (d.diaSemana) {
+      const limpo = normalizarTexto(d.diaSemana);
+      const match = DIAS_DA_SEMANA_ORDEM_OFICIAL.find((dia) => {
+        const alvo = normalizarTexto(dia.nome);
+        return limpo && alvo && (limpo.includes(alvo) || alvo.includes(limpo));
+      });
+      if (match) return match.numero;
+    }
+    if (d.data) {
+      try {
+        const dt = parseDataUniversal(d.data);
+        if (dt) return dt.getDay();
+      } catch {
+        // ignora
+      }
+    }
+    return -1;
+  };
 
-  const t5 = performance.now();
-  console.log(`[PERF PDF] T5: Dados recebidos pelo frontend e montados, iniciando jsPDF (${(t5 - t0).toFixed(2)}ms total)`);
+  const ordenados = [...ddsSemanaCarteira].sort((a, b) =>
+    String(a.horario || a.idDDS || '').localeCompare(String(b.horario || b.idDDS || ''))
+  );
+  const buckets = new Map<number, DDS[]>();
+  for (const d of ordenados) {
+    const idxDia = obterIndiceDia(d);
+    const list = buckets.get(idxDia) || [];
+    list.push(d);
+    buckets.set(idxDia, list);
+  }
+  const maxRodadas = Math.max(1, ...Array.from(buckets.values()).map((arr) => arr.length));
+  const rodadas: DDS[][] = [];
+  for (let r = 0; r < maxRodadas; r++) {
+    const rodadaAtual: DDS[] = [];
+    for (const [, arr] of buckets.entries()) {
+      if (arr[r]) rodadaAtual.push(arr[r]);
+    }
+    rodadas.push(rodadaAtual.length > 0 ? rodadaAtual : ddsSemanaCarteira);
+  }
 
   // Formato A4 Paisagem (Landscape): 297mm x 210mm
   const doc = new jsPDF({
@@ -495,6 +547,14 @@ export async function gerarPDFSemanalDDPS(
     unit: 'mm',
     format: 'a4'
   });
+
+  const t5 = performance.now();
+  for (let rodadaIdx = 0; rodadaIdx < rodadas.length; rodadaIdx++) {
+    if (rodadaIdx > 0) doc.addPage();
+    const { diasMapeados, participantesAcumulados } = await carregarDadosSemanaAcumulados(rodadas[rodadaIdx]);
+    if (rodadaIdx === 0) {
+      console.log(`[PERF PDF] T5: Dados recebidos pelo frontend e montados, iniciando jsPDF (${(performance.now() - t0).toFixed(2)}ms total)`);
+    }
 
   const pageWidth = doc.internal.pageSize.getWidth(); // 297mm
   const pageHeight = doc.internal.pageSize.getHeight(); // 210mm
@@ -541,12 +601,12 @@ export async function gerarPDFSemanalDDPS(
   const midLeftX = marginLeft + 96;
   doc.line(midLeftX, row1Y, midLeftX, row4Y);
 
-  const intervalo = obterIntervaloSemana(status, ddsSemana);
+  const intervalo = obterIntervaloSemana(status, ddsSemanaCarteira);
   const contratada = (status as any)?.empresa || (status as any)?.contratada || '';
   const subcontratada = (status as any)?.subcontratada || '';
   const semanaTexto = `${intervalo.dataInicioStr} a ${intervalo.dataFimStr}`;
   
-  // Busca o LOCAL do DDS em qualquer dia da semana ou no array ddsSemana
+  // Busca o LOCAL do DDS apenas entre os registros da carteira selecionada
   let localStr = '';
   for (const d of diasMapeados) {
     if (d.dds?.local && d.dds.local.trim() !== '') {
@@ -555,7 +615,7 @@ export async function gerarPDFSemanalDDPS(
     }
   }
   if (!localStr) {
-    for (const d of ddsSemana) {
+    for (const d of ddsSemanaCarteira) {
       if (d?.local && d.local.trim() !== '') {
         localStr = d.local.trim();
         break;
@@ -590,11 +650,16 @@ export async function gerarPDFSemanalDDPS(
   doc.setFont('helvetica', 'normal');
   doc.text(localStr, midLeftX + 13, row2Y + 4.2);
 
-  // Linha 3: Responsável SHE
+  // Linha 3: Responsável SHE | Carteira
   doc.setFont('helvetica', 'bold');
   doc.text('Responsável SHE: ', marginLeft + 2, row3Y + 4.2);
   doc.setFont('helvetica', 'bold');
   doc.text(responsavelSHE, marginLeft + 28, row3Y + 4.2);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Carteira: ', midLeftX + 2, row3Y + 4.2);
+  doc.setFont('helvetica', 'bold');
+  doc.text(carteiraNorm, midLeftX + 16, row3Y + 4.2);
 
   // BLOCO DIREITO: QUADRO DO EMOCIOGRAMA E LEGENDA
   const rightX = marginLeft + leftColW;
@@ -944,24 +1009,36 @@ export async function gerarPDFSemanalDDPS(
     });
   }
 
-  // 5. LINHA DE ASSINATURA DO ENCARREGADO
+  // 5. LINHA DE ASSINATURA DO ENCARREGADO RESPONSÁVEL PELO DDS
   const encRowY = bodyStartY + totalRows * partRowH;
-  const encRowH = 5.0;
+  const encRowH = 9.0;
 
-  // Bloco Esquerdo de texto
+  // Bloco Esquerdo de texto (descrição fixa obrigatória)
   doc.setFillColor(255, 255, 255);
   doc.rect(marginLeft, encRowY, numColW + nomeColW, encRowH, 'FD');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6);
-  doc.text('Assinatura do Encarregado responsável pelo DDS', marginLeft + 2, encRowY + 3.4);
+  doc.setFontSize(5.8);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Assinatura do encarregado responsável pelo DDS', marginLeft + 2, encRowY + 5.2);
 
-  // 7 Caixas de Assinatura para cada dia
+  // 7 Caixas de Assinatura para cada dia (assinatura abaixo da descrição + nome do Responsável pelo DDS)
   diasMapeados.forEach((d, diaIdx) => {
     const diaX = marginLeft + numColW + nomeColW + diaIdx * diaBlockW;
     doc.rect(diaX, encRowY, diaBlockW, encRowH);
+
+    const nomeRespDDS = d.dds?.encarregadoNome ? String(d.dds.encarregadoNome).trim() : '';
+    if (nomeRespDDS) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(4.4);
+      doc.setTextColor(60, 60, 60);
+      const nomeLinha = doc.splitTextToSize(nomeRespDDS, diaBlockW - 2)[0] || nomeRespDDS;
+      doc.text(nomeLinha, diaX + diaBlockW / 2, encRowY + 2.3, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+    }
+
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.5);
-    doc.text('Ass:', diaX + 1.5, encRowY + 3.4);
+    doc.setFontSize(4.8);
+    doc.text('Ass:', diaX + 1.2, encRowY + 6.4);
 
     if (d.dds && d.dds.assinaturaEncarregado && String(d.dds.assinaturaEncarregado).startsWith('data:image')) {
       console.log(`[DIAGNÓSTICO PDF FRONTEND] Desenhando assinatura encarregado dia ${diaIdx}: ASSINATURA ENVIADA AO PDF: true, TAMANHO: ${String(d.dds.assinaturaEncarregado).length}`);
@@ -969,10 +1046,10 @@ export async function gerarPDFSemanalDDPS(
         doc.addImage(
           String(d.dds.assinaturaEncarregado),
           'PNG',
-          diaX + 7,
-          encRowY + 0.5,
-          diaBlockW - 8,
-          encRowH - 1.0
+          diaX + 6.2,
+          encRowY + 2.8,
+          diaBlockW - 7.4,
+          encRowH - 3.4
         );
       } catch (err) {
         console.warn(`[PDF] Erro ao renderizar assinatura encarregado do dia ${diaIdx}:`, err);
@@ -991,15 +1068,368 @@ export async function gerarPDFSemanalDDPS(
   doc.setFontSize(6);
   doc.text('Observação:', marginLeft + 2, obsRowY + 3.4);
 
+  if (rodadas.length > 1) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.5);
+    doc.setTextColor(90, 90, 90);
+    doc.text(`Folha ${rodadaIdx + 1} de ${rodadas.length}`, marginLeft + contentWidth - 2, obsRowY + 3.4, { align: 'right' });
+    doc.setTextColor(0, 0, 0);
+  }
+  } // Fim do loop de rodadas/páginas
+
   const t6 = performance.now();
   console.log(`[PERF PDF] T6: Desenho do jsPDF concluído (${(t6 - t5).toFixed(2)}ms)`);
 
-  // Salva o PDF com nome padronizado
-  const nomeArquivo = `DDPS_Folha_Semanal_${status?.semana || 'Oficial'}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  // Salva o PDF com nome padronizado contendo a carteira selecionada
+  const nomeArquivo = `DDPS_Folha_Semanal_${slugCarteira(carteiraNorm)}_${status?.semana || 'Oficial'}_${new Date().toISOString().slice(0, 10)}.pdf`;
   doc.save(nomeArquivo);
 
   const t7 = performance.now();
   console.log(`[PERF PDF] T7: Download do PDF concluído (Tempo total T0->T7: ${(t7 - t0).toFixed(2)}ms)`);
+}
+
+/* ============================================================
+ * PDF INDIVIDUAL POR REGISTRO DE DDPS (INDEPENDENTE POR ID_DDS)
+ * ============================================================ */
+
+export async function gerarPDFIndividualDDPS(
+  status: DDPSStatus | null,
+  ddsBase: DDS,
+  carteiraObrigatoria?: CarteiraDDPS
+): Promise<void> {
+  if (!ddsBase || !ddsBase.idDDS) {
+    throw new Error('Registro DDPS inválido para geração de PDF individual.');
+  }
+
+  let ddsCompleto: DDS = { ...ddsBase };
+  let participantes: Participante[] = Array.isArray(ddsBase.participantes) ? [...ddsBase.participantes] : [];
+
+  // Carrega os dados completos exclusivamente deste ID_DDS (nunca mistura registros do mesmo dia)
+  try {
+    const res = await api.getDDSCompleto(ddsBase.idDDS);
+    if (res && res.sucesso) {
+      if (res.dds) {
+        ddsCompleto = {
+          ...ddsBase,
+          ...res.dds,
+          encarregadoNome: res.dds.encarregadoNome || ddsBase.encarregadoNome || '',
+          assinaturaEncarregado: res.dds.assinaturaEncarregado || ddsBase.assinaturaEncarregado || ''
+        };
+      }
+      if (Array.isArray(res.participantes) && res.participantes.length > 0) {
+        participantes = res.participantes;
+      }
+    }
+  } catch (err) {
+    console.warn('[PDF INDIVIDUAL] Fallback para dados locais do registro:', err);
+  }
+
+  if (!ddsCompleto.assinaturaEncarregado || ddsCompleto.assinaturaEncarregado.trim() === '') {
+    try {
+      const assEnc = await api.buscarAssinaturaEncarregado(ddsBase.idDDS);
+      if (assEnc) ddsCompleto.assinaturaEncarregado = assEnc;
+    } catch {
+      // ignora
+    }
+  }
+
+  const carteiraRegistro = normalizarCarteira(ddsCompleto.carteira);
+  const carteiraInformada = carteiraObrigatoria ? normalizarCarteira(carteiraObrigatoria) : '';
+  const carteiraExib = carteiraInformada || carteiraRegistro;
+
+  if (!carteiraExib) {
+    throw new Error('Selecione obrigatoriamente a carteira (Carteira Maior ou Carteira Menor) antes de gerar o PDF.');
+  }
+  if (carteiraRegistro && carteiraInformada && carteiraRegistro !== carteiraInformada) {
+    throw new Error(`Este registro pertence à ${carteiraRegistro} e não pode ser emitido como ${carteiraInformada}.`);
+  }
+
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4'
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
+  const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
+  const margin = 12;
+  const contentW = pageWidth - margin * 2;
+  const bottomLimit = pageHeight - 16;
+
+  const dataExib = ddsCompleto.data ? formatarDataApenas(ddsCompleto.data) : 'Não informado';
+  const horaExib = ddsCompleto.horario ? formatarHoraApenas(ddsCompleto.horario) : 'Não informado';
+  const empresaStr = String((status as any)?.empresa || (status as any)?.contratada || '').trim();
+  const respSHE = String(ddsCompleto.responsavel || status?.responsavelPadrao || 'Não informado').trim();
+  const respDDSNome = String(ddsCompleto.encarregadoNome || '').trim();
+
+  // Cabeçalho institucional branco, limpo e corporativo (repetido em todas as páginas)
+  const desenharCabecalho = () => {
+    doc.setDrawColor(180, 185, 195);
+    doc.setFillColor(255, 255, 255);
+    doc.setLineWidth(0.35);
+    doc.rect(margin, 10, contentW, 24, 'FD');
+
+    // Faixa superior discreta
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(90, 96, 108);
+    doc.text(empresaStr ? `${empresaStr} | DDPS` : 'DDPS — REGISTRO INDIVIDUAL', margin + 4, 15.5);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`ID: ${ddsCompleto.idDDS}`, pageWidth - margin - 4, 15.5, { align: 'right' });
+
+    doc.setDrawColor(220, 224, 230);
+    doc.line(margin, 17.8, pageWidth - margin, 17.8);
+
+    // Título central
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.setTextColor(20, 24, 32);
+    doc.text('DIÁLOGO DIÁRIO PARTICIPATIVO DE SEGURANÇA', pageWidth / 2, 24.5, { align: 'center' });
+
+    doc.setDrawColor(220, 224, 230);
+    doc.line(margin, 27.2, pageWidth - margin, 27.2);
+
+    // Linha inferior: Data | Horário | Carteira | Responsável SHE
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(55, 62, 74);
+    const linhaMeta = `Data: ${dataExib}  |  Horário: ${horaExib}  |  ${carteiraExib}  |  Responsável SHE: ${respSHE}`;
+    doc.text(linhaMeta, pageWidth / 2, 31.6, { align: 'center' });
+    doc.setTextColor(0, 0, 0);
+  };
+
+  let y = 39;
+  desenharCabecalho();
+
+  const ensureSpace = (neededH: number) => {
+    if (y + neededH > bottomLimit) {
+      doc.addPage();
+      desenharCabecalho();
+      y = 39;
+    }
+  };
+
+  // Bloco de identificação do DDPS
+  const drawInfoField = (label: string, value: string, x: number, topY: number, width: number, minH = 11) => {
+    const safeVal = value && value.trim() ? value.trim() : 'Não informado';
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    const lines = doc.splitTextToSize(safeVal, width - 5);
+    const boxH = Math.max(minH, 6.2 + lines.length * 4.0);
+    doc.setDrawColor(195, 200, 208);
+    doc.setFillColor(255, 255, 255);
+    doc.rect(x, topY, width, boxH, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.5);
+    doc.setTextColor(100, 108, 120);
+    doc.text(label.toUpperCase(), x + 2.5, topY + 3.8);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(20, 24, 32);
+    doc.text(lines, x + 2.5, topY + 8.0);
+    return boxH;
+  };
+
+  const halfW = contentW / 2;
+  const hRow1 = Math.max(
+    drawInfoField('Local', ddsCompleto.local || '', margin, y, halfW),
+    drawInfoField('Dia da Semana', ddsCompleto.diaSemana || '', margin + halfW, y, halfW)
+  );
+  y += hRow1 + 1.5;
+
+  const hRow2 = Math.max(
+    drawInfoField('Responsável SHE pelo DDS', respSHE, margin, y, halfW),
+    drawInfoField('Responsável pelo DDS', respDDSNome, margin + halfW, y, halfW)
+  );
+  y += hRow2 + 2.5;
+
+  // Tema
+  const temaLines = doc.splitTextToSize(ddsCompleto.tema || 'Não informado', contentW - 5);
+  const temaH = Math.max(12, 6.5 + temaLines.length * 4.3);
+  ensureSpace(temaH + 3);
+  y += drawInfoField('Tema', ddsCompleto.tema || 'Não informado', margin, y, contentW, 12) + 2.5;
+
+  // Conteúdo Programático
+  const conteudoLines = doc.splitTextToSize(ddsCompleto.conteudo || 'Não informado', contentW - 5);
+  const conteudoH = Math.max(18, 7 + conteudoLines.length * 4.0);
+  ensureSpace(conteudoH + 3);
+  y += drawInfoField('Conteúdo Programático', ddsCompleto.conteudo || 'Não informado', margin, y, contentW, 18) + 2.5;
+
+  // Observações (quando houver)
+  if (ddsCompleto.observacoes && ddsCompleto.observacoes.trim()) {
+    const obsLines = doc.splitTextToSize(ddsCompleto.observacoes.trim(), contentW - 5);
+    const obsH = Math.max(12, 6.5 + obsLines.length * 4.0);
+    ensureSpace(obsH + 3);
+    y += drawInfoField('Observações', ddsCompleto.observacoes.trim(), margin, y, contentW, 12) + 3;
+  } else {
+    y += 1.5;
+  }
+
+  // Tabela de Participantes
+  ensureSpace(18);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(25, 30, 40);
+  doc.text(`LISTA DE PRESENÇA E EMOCIOGRAMA (${participantes.length} participante(s))`, margin, y + 3.5);
+  y += 5.5;
+
+  const colN = 10;
+  const colNome = 86;
+  const colEmo = 30;
+  const colAss = contentW - colN - colNome - colEmo;
+
+  const drawPartHeader = () => {
+    doc.setDrawColor(160, 166, 176);
+    doc.setFillColor(244, 246, 248);
+    doc.rect(margin, y, contentW, 7, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(35, 42, 54);
+    doc.text('Nº', margin + colN / 2, y + 4.7, { align: 'center' });
+    doc.text('NOME DO PARTICIPANTE', margin + colN + 2, y + 4.7);
+    doc.text('EMOCIOGRAMA', margin + colN + colNome + colEmo / 2, y + 4.7, { align: 'center' });
+    doc.text('ASSINATURA / JUSTIFICATIVA', margin + colN + colNome + colEmo + colAss / 2, y + 4.7, { align: 'center' });
+    y += 7;
+  };
+
+  drawPartHeader();
+
+  const partSorted = [...participantes].sort((a, b) =>
+    String(a.nome || '').localeCompare(String(b.nome || ''), 'pt-BR')
+  );
+
+  const rowH = 9.5;
+  if (partSorted.length === 0) {
+    doc.setDrawColor(195, 200, 208);
+    doc.rect(margin, y, contentW, 9);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(110, 115, 125);
+    doc.text('Nenhum participante registrado neste diálogo.', margin + contentW / 2, y + 5.7, { align: 'center' });
+    y += 9;
+  } else {
+    partSorted.forEach((p, idx) => {
+      if (y + rowH > bottomLimit) {
+        doc.addPage();
+        desenharCabecalho();
+        y = 39;
+        drawPartHeader();
+      }
+
+      doc.setDrawColor(195, 200, 208);
+      doc.setFillColor(255, 255, 255);
+      doc.rect(margin, y, colN, rowH, 'FD');
+      doc.rect(margin + colN, y, colNome, rowH, 'FD');
+      doc.rect(margin + colN + colNome, y, colEmo, rowH, 'FD');
+      doc.rect(margin + colN + colNome + colEmo, y, colAss, rowH, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(40, 45, 55);
+      doc.text(String(idx + 1), margin + colN / 2, y + 5.8, { align: 'center' });
+
+      const nomeFmt = doc.splitTextToSize(String(p.nome || '').toUpperCase(), colNome - 4)[0] || '';
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.text(nomeFmt, margin + colN + 2, y + 5.8);
+
+      const isAusente = Boolean(p.ausente);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      if (isAusente) {
+        doc.setTextColor(175, 30, 30);
+        doc.text('AUSENTE', margin + colN + colNome + colEmo / 2, y + 5.8, { align: 'center' });
+        const motivo = sanitizeMotivoAusencia(p.motivoAusencia) || 'Ausente';
+        doc.text(motivo, margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
+      } else {
+        const emo = String(p.emociograma || 'BOM').toUpperCase();
+        if (emo === 'BOM') doc.setTextColor(21, 128, 61);
+        else if (emo === 'REGULAR') doc.setTextColor(161, 98, 7);
+        else doc.setTextColor(185, 28, 28);
+        doc.text(emo, margin + colN + colNome + colEmo / 2, y + 5.8, { align: 'center' });
+        doc.setTextColor(0, 0, 0);
+
+        if (p.assinatura && String(p.assinatura).startsWith('data:image')) {
+          try {
+            doc.addImage(String(p.assinatura), 'PNG', margin + colN + colNome + colEmo + 6, y + 0.8, colAss - 12, rowH - 1.6);
+          } catch {
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(7);
+            doc.text('Assinado', margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
+          }
+        } else {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7);
+          doc.text('Presença confirmada', margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
+        }
+      }
+
+      doc.setTextColor(0, 0, 0);
+      y += rowH;
+    });
+  }
+
+  // Bloco fixo obrigatório de assinatura do responsável pelo DDS
+  y += 6;
+  const sigBoxH = 34;
+  ensureSpace(sigBoxH + 2);
+
+  doc.setDrawColor(160, 166, 176);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(margin, y, contentW, sigBoxH, 'FD');
+
+  // Descrição fixa exata solicitada
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(20, 24, 32);
+  doc.text('Assinatura do encarregado responsável pelo DDS', margin + contentW / 2, y + 6.5, { align: 'center' });
+
+  // Área da assinatura digital abaixo da descrição fixa
+  if (ddsCompleto.assinaturaEncarregado && String(ddsCompleto.assinaturaEncarregado).startsWith('data:image')) {
+    try {
+      doc.addImage(
+        String(ddsCompleto.assinaturaEncarregado),
+        'PNG',
+        margin + contentW / 2 - 36,
+        y + 8.5,
+        72,
+        16
+      );
+    } catch (err) {
+      console.warn('[PDF INDIVIDUAL] Erro ao desenhar assinatura do responsável:', err);
+    }
+  }
+
+  // Linha e nome digitado em "Responsável pelo DDS"
+  doc.setDrawColor(100, 108, 120);
+  doc.setLineWidth(0.3);
+  doc.line(margin + contentW / 2 - 48, y + 26, margin + contentW / 2 + 48, y + 26);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(35, 42, 54);
+  doc.text(
+    respDDSNome ? `Responsável pelo DDS: ${respDDSNome}` : 'Responsável pelo DDS: Não informado',
+    margin + contentW / 2,
+    y + 30.8,
+    { align: 'center' }
+  );
+
+  // Rodapé discreto com paginação própria (Página X de Y)
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(220, 224, 230);
+    doc.line(margin, pageHeight - 12, pageWidth - margin, pageHeight - 12);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(110, 118, 130);
+    doc.text(`DDPS • Registro ${ddsCompleto.idDDS}`, margin, pageHeight - 7.5);
+    doc.text(`Página ${p} de ${totalPages}`, pageWidth - margin, pageHeight - 7.5, { align: 'right' });
+  }
+
+  const safeId = String(ddsCompleto.idDDS).replace(/[^a-zA-Z0-9_-]/g, '_');
+  doc.save(`DDPS_Individual_${slugCarteira(carteiraExib)}_${safeId}.pdf`);
 }
 
 /**
@@ -1011,8 +1441,19 @@ export function gerarRelatorioGerencialPDF(
   ddsFiltrados: any[],
   metricas: any,
   filtroPeriodo: string = 'todos',
-  filtroResponsavel: string = 'todos'
+  filtroResponsavel: string = 'todos',
+  carteiraSelecionada?: CarteiraDDPS
 ) {
+  const carteiraNorm = normalizarCarteira(carteiraSelecionada);
+  if (!carteiraNorm) {
+    throw new Error('Selecione obrigatoriamente a carteira (Carteira Maior ou Carteira Menor) antes de gerar o relatório gerencial.');
+  }
+
+  const ddsPorCarteira = filtrarDDSPorCarteira(ddsFiltrados, carteiraNorm);
+  if (ddsPorCarteira.length === 0) {
+    throw new Error(`Nenhum DDPS de ${carteiraNorm} encontrado com os filtros atuais.`);
+  }
+
   const doc = new jsPDF('p', 'mm', 'a4');
   const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
   const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
@@ -1256,7 +1697,7 @@ export function gerarRelatorioGerencialPDF(
   doc.text('7. HISTÓRICO DETALHADO DOS DIÁLOGOS', margin, currentY);
   currentY += 6;
 
-  const historicoRows = ddsFiltrados.map((item: any) => {
+  const historicoRows = ddsPorCarteira.map((item: any) => {
     const dataFmt = item.data ? formatarDataApenas(item.data) : '-';
     const modalidade = item.isGeral ? 'DDPS Geral' : 'Convencional';
     const responsavel = item.responsavel || '-';
@@ -1334,7 +1775,7 @@ export function gerarRelatorioGerencialPDF(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
     doc.setTextColor(71, 85, 105); // Slate 600
-    const infoLinhaInferior = `Período: ${periodoTexto}   •   Unidade: Engenharia / DDPS   •   Responsável: ${responsavelTexto}`;
+    const infoLinhaInferior = `${carteiraNorm}   •   Período: ${periodoTexto}   •   Responsável: ${responsavelTexto}`;
     doc.text(infoLinhaInferior, pageWidth / 2, topY + 17, { align: 'center' });
 
     // Linha Divisória Discreta
@@ -1364,7 +1805,7 @@ export function gerarRelatorioGerencialPDF(
     doc.line(margin, pageHeight - 14, pageWidth - margin, pageHeight - 14);
   }
 
-  // Salva o PDF com nome profissional
-  const nomeArquivo = `Relatorio_Gerencial_DDPS_${new Date().toISOString().substring(0, 10)}.pdf`;
+  // Salva o PDF com nome profissional contendo a carteira
+  const nomeArquivo = `Relatorio_Gerencial_DDPS_${slugCarteira(carteiraNorm)}_${new Date().toISOString().substring(0, 10)}.pdf`;
   doc.save(nomeArquivo);
 }

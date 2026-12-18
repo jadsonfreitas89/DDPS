@@ -21,7 +21,8 @@ import {
   Funcionario,
   DDS,
   Participante,
-  Usuario
+  Usuario,
+  CarteiraDDPS
 } from './types';
 
 import {
@@ -586,26 +587,117 @@ export default function App() {
   // CRIAR NOVO DDS
   // ==========================================================
 
+  const handleUpdateResponsavelSHE = async (nome: string): Promise<{ sucesso: boolean; erro?: string }> => {
+    const res = await api.definirResponsavelSHE(nome);
+    if (res.sucesso && res.responsavelSHE) {
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              responsavelPadrao: res.responsavelSHE,
+              responsavelSheAtualizadoEm: res.atualizadoEm,
+              responsavelSheAtualizadoPor: res.atualizadoPor
+            }
+          : prev
+      );
+      showToast(`Responsável SHE oficial atualizado para "${res.responsavelSHE}".`, 'success');
+      return { sucesso: true };
+    }
+    return { sucesso: false, erro: res.erro || 'Não foi possível atualizar o Responsável SHE.' };
+  };
+
+  const upsertDDSById = (list: DDS[], record: DDS): DDS[] => {
+    const idx = list.findIndex((d) => d.idDDS === record.idDDS);
+    if (idx >= 0) {
+      const copy = [...list];
+      copy[idx] = { ...copy[idx], ...record };
+      return copy;
+    }
+    return [record, ...list];
+  };
+
   const handleCreateDDS =
     async (
       formData: {
+        idDDS?: string;
         tema: string;
         conteudo: string;
         local: string;
         responsavel: string;
+        carteira: CarteiraDDPS;
         observacoes?: string;
         encarregadoId?: string;
         encarregadoNome?: string;
+        assinaturaEncarregado?: string;
       }
     ) => {
 
       setIsActionLoading(true);
 
       try {
+        const isEditingDraft = Boolean(formData.idDDS && activeDDS && activeDDS.idDDS === formData.idDDS);
+        const assinaturaInicial = formData.assinaturaEncarregado || '';
+        const hasAssinatura = Boolean(assinaturaInicial && assinaturaInicial.trim().length > 50);
+        const horaAss = hasAssinatura ? (activeDDS?.horarioFinalizacao || getHoraAtualSaoPaulo()) : activeDDS?.horarioFinalizacao;
+        const dataAss = hasAssinatura ? (activeDDS?.finalizedAt || new Date().toISOString()) : activeDDS?.finalizedAt;
+
+        if (isEditingDraft && activeDDS) {
+          const updatedDDS: DDS = {
+            ...activeDDS,
+            tema: formData.tema,
+            conteudo: formData.conteudo,
+            local: formData.local,
+            responsavel: formData.responsavel,
+            carteira: formData.carteira,
+            observacoes: formData.observacoes,
+            encarregadoId: formData.encarregadoId || '',
+            encarregadoNome: formData.encarregadoNome || '',
+            assinaturaEncarregado: assinaturaInicial || activeDDS.assinaturaEncarregado || '',
+            horarioFinalizacao: horaAss,
+            dataFinalizacao: dataAss,
+            finalizedAt: dataAss
+          };
+
+          if (!activeDDS.idDDS.startsWith('DDS-OFFLINE-')) {
+            await api.atualizarDDS({
+              idDDS: activeDDS.idDDS,
+              tema: formData.tema,
+              conteudo: formData.conteudo,
+              local: formData.local,
+              responsavel: formData.responsavel,
+              carteira: formData.carteira,
+              observacoes: formData.observacoes,
+              encarregadoId: formData.encarregadoId || '',
+              encarregadoNome: formData.encarregadoNome || '',
+              assinaturaEncarregado: formData.assinaturaEncarregado
+            });
+          } else {
+            await offlineStorage.saveDDS(updatedDDS);
+            LocalDDSStorage.saveDDS(updatedDDS);
+          }
+
+          setActiveDDS(updatedDDS);
+          setDdsSemana((prev) => upsertDDSById(prev, updatedDDS));
+          setAllDDS((prev) => upsertDDSById(prev, updatedDDS));
+
+          showToast('Dados do DDS atualizados com sucesso!', 'success');
+          setCurrentScreen('participantes');
+          return;
+        }
 
         const result =
           await api.criarDDS(
-            formData
+            {
+              tema: formData.tema,
+              conteudo: formData.conteudo,
+              local: formData.local,
+              responsavel: formData.responsavel,
+              carteira: formData.carteira,
+              observacoes: formData.observacoes,
+              encarregadoId: formData.encarregadoId || '',
+              encarregadoNome: formData.encarregadoNome || '',
+              assinaturaEncarregado: assinaturaInicial || undefined
+            }
           );
 
         const isOffline = Boolean(result.offline || String(result.idDDS).startsWith('DDS-OFFLINE-'));
@@ -651,6 +743,9 @@ export default function App() {
           responsavel:
             formData.responsavel,
 
+          carteira:
+            formData.carteira,
+
           observacoes:
             formData.observacoes,
 
@@ -667,12 +762,23 @@ export default function App() {
             formData.encarregadoNome || '',
 
           assinaturaEncarregado:
-            ''
+            assinaturaInicial,
+
+          horarioFinalizacao:
+            horaAss,
+
+          dataFinalizacao:
+            dataAss,
+
+          finalizedAt:
+            dataAss
         };
 
         setActiveDDS(
           novoDDS
         );
+        setDdsSemana((prev) => upsertDDSById(prev, novoDDS));
+        setAllDDS((prev) => upsertDDSById(prev, novoDDS));
 
         setParticipantesMap({});
 
@@ -882,9 +988,18 @@ export default function App() {
       const dataTermino = activeDDS.finalizedAt || activeDDS.dataFinalizacao || new Date().toISOString();
       const duracaoMin = calcularDuracaoMinutos(horaTermino);
 
-      // 1 Única Chamada HTTP Consolidada para salvar participantes e finalizar
+      // 1 Única Chamada HTTP Consolidada para salvar dados completos, responsável, assinatura, participantes e finalizar
       const resultado = await api.salvarDDSCompleto({
         idDDS: currentIdDDS,
+        tema: activeDDS.tema,
+        conteudo: activeDDS.conteudo,
+        local: activeDDS.local,
+        responsavel: activeDDS.responsavel,
+        carteira: activeDDS.carteira || undefined,
+        observacoes: activeDDS.observacoes,
+        encarregadoId: activeDDS.encarregadoId || '',
+        encarregadoNome: activeDDS.encarregadoNome || '',
+        assinaturaEncarregado: activeDDS.assinaturaEncarregado || '',
         participantes: payloadParts,
         finalizar: true,
         horarioFinalizacao: horaTermino,
@@ -905,43 +1020,27 @@ export default function App() {
       }
 
       const isOfflineOp = Boolean((resultado as any).offline || currentIdDDS.startsWith('DDS-OFFLINE-'));
+      const confirmedIdDDS = String((resultado as any).idDDS || currentIdDDS).trim();
 
-      // Atualiza a lista localmente sem necessidade de re-query HTTP completa
-      const updatedStatus: DDS['status'] = 'finalizado';
-      const updatedSyncStatus = isOfflineOp ? 'pending' : 'synced';
+      // Atualiza (ou insere por idDDS, nunca por data) a lista localmente sem sobrescrever outros DDPS do mesmo dia
+      const finalizedRecord: DDS = {
+        ...activeDDS,
+        idDDS: confirmedIdDDS,
+        status: 'finalizado',
+        syncStatus: isOfflineOp ? 'pending' : 'synced',
+        participantesQtd: participantesFinal.length,
+        participantes: participantesFinal,
+        horarioFinalizacao: horaTermino,
+        dataFinalizacao: dataTermino,
+        finalizedAt: dataTermino,
+        duracaoMinutos: duracaoMin !== null ? duracaoMin : undefined
+      };
 
-      setDdsSemana((prev) =>
-        prev.map((d) =>
-          d.idDDS === currentIdDDS
-            ? { 
-                ...d, 
-                status: updatedStatus, 
-                syncStatus: updatedSyncStatus, 
-                participantesQtd: participantesFinal.length,
-                horarioFinalizacao: horaTermino,
-                dataFinalizacao: dataTermino,
-                finalizedAt: dataTermino,
-                duracaoMinutos: duracaoMin !== null ? duracaoMin : undefined
-              }
-            : d
-        )
-      );
-      setAllDDS((prev) =>
-        prev.map((d) =>
-          d.idDDS === currentIdDDS
-            ? { 
-                ...d, 
-                status: updatedStatus, 
-                syncStatus: updatedSyncStatus, 
-                participantesQtd: participantesFinal.length,
-                horarioFinalizacao: horaTermino,
-                dataFinalizacao: dataTermino,
-                finalizedAt: dataTermino,
-                duracaoMinutos: duracaoMin !== null ? duracaoMin : undefined
-              }
-            : d
-        )
-      );
+      await offlineStorage.saveDDS(finalizedRecord).catch(() => {});
+      LocalDDSStorage.saveDDS(finalizedRecord);
+
+      setDdsSemana((prev) => upsertDDSById(prev, finalizedRecord));
+      setAllDDS((prev) => upsertDDSById(prev, finalizedRecord));
 
       // LIMPA RASCUNHO IMEDIATAMENTE NO CLIENTE E NO SERVIDOR (sem delay)
       localStorage.removeItem(getDraftStorageKey());
@@ -1419,6 +1518,23 @@ export default function App() {
             {currentScreen === 'usuarios' && currentUser && (
               <UserManagementView
                 currentUser={currentUser}
+                responsavelSHEAtual={status?.responsavelPadrao || ''}
+                responsavelSHEMeta={{
+                  atualizadoEm: status?.responsavelSheAtualizadoEm,
+                  atualizadoPor: status?.responsavelSheAtualizadoPor
+                }}
+                onResponsavelSHEUpdated={(nome, meta) => {
+                  setStatus((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          responsavelPadrao: nome,
+                          responsavelSheAtualizadoEm: meta?.atualizadoEm,
+                          responsavelSheAtualizadoPor: meta?.atualizadoPor
+                        }
+                      : prev
+                  );
+                }}
                 onBack={() => setCurrentScreen('inicio')}
               />
             )}
@@ -1460,6 +1576,18 @@ export default function App() {
 
                 status={
                   status
+                }
+
+                currentUser={
+                  currentUser
+                }
+
+                initialData={
+                  activeDDS
+                }
+
+                onUpdateResponsavelSHE={
+                  handleUpdateResponsavelSHE
                 }
 
                 onCancel={() =>
@@ -1588,14 +1716,14 @@ export default function App() {
                     try {
                       await api.registrarAssinaturaEncarregado(
                         activeDDS.idDDS,
-                        activeDDS.encarregadoId || '',
+                        activeDDS.encarregadoId || 'RESPONSAVEL_DDS',
                         assinatura,
                         horaConclusao,
                         dataConclusao
                       );
-                      showToast('Assinatura do encarregado registrada com horário oficial de conclusão!', 'success');
+                      showToast('Assinatura do responsável pelo DDS registrada com horário oficial de conclusão!', 'success');
                     } catch (err) {
-                      console.error('Erro ao salvar assinatura de encarregado:', err);
+                      console.error('Erro ao salvar assinatura do responsável pelo DDS:', err);
                       showToast('Salvo offline. Sincronização pendente.', 'info');
                     }
                   }

@@ -1,5 +1,6 @@
-import { DDPSStatus, Funcionario, DDS, Participante, Emociograma, Usuario, PerfilUsuario } from '../types';
+import { DDPSStatus, Funcionario, DDS, Participante, Emociograma, Usuario, PerfilUsuario, CarteiraDDPS } from '../types';
 import { sanitizeMotivoAusencia } from '../utils/absenceUtils';
+import { normalizarCarteira } from '../utils/carteiraUtils';
 import { offlineStorage } from './offlineStorage';
 
 const TIMEOUT_MS = 60000;
@@ -1058,7 +1059,7 @@ export const api = {
       const fallback =
         getFallbackStatus();
 
-      return {
+      const resultStatus: DDPSStatus = {
 
         semana:
           payload.semana ??
@@ -1091,8 +1092,22 @@ export const api = {
         responsavelPadrao:
           payload.responsavelPadrao ||
           payload.responsavel ||
-          'Engenharia / SESMT'
+          'Engenharia / SESMT',
+
+        responsavelSheAtualizadoEm:
+          payload.responsavelSheAtualizadoEm || undefined,
+
+        responsavelSheAtualizadoPor:
+          payload.responsavelSheAtualizadoPor || undefined
       };
+
+      try {
+        await offlineStorage.saveCachedStatus(resultStatus);
+      } catch {
+        // ignora erro de cache local
+      }
+
+      return resultStatus;
 
     } catch (err) {
 
@@ -1101,7 +1116,146 @@ export const api = {
         err
       );
 
+      try {
+        const cached = await offlineStorage.getCachedStatus();
+        if (cached && cached.responsavelPadrao) {
+          return {
+            ...getFallbackStatus(),
+            responsavelPadrao: cached.responsavelPadrao,
+            responsavelSheAtualizadoEm: cached.responsavelSheAtualizadoEm,
+            responsavelSheAtualizadoPor: cached.responsavelSheAtualizadoPor
+          };
+        }
+      } catch {
+        // ignora erro de cache local
+      }
+
       return getFallbackStatus();
+    }
+  },
+
+  async obterResponsavelSHE(): Promise<{
+    sucesso: boolean;
+    responsavelSHE: string;
+    atualizadoEm?: string;
+    atualizadoPor?: string;
+    erro?: string;
+  }> {
+    try {
+      const res = await fetchWithFallback('obterResponsavelSHE');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const data = JSON.parse(text);
+      if (data && data.sucesso !== false && (data.responsavelSHE || data.responsavelPadrao)) {
+        const nome = String(data.responsavelSHE || data.responsavelPadrao).trim();
+        try {
+          const cached = (await offlineStorage.getCachedStatus()) || getFallbackStatus();
+          await offlineStorage.saveCachedStatus({
+            ...cached,
+            responsavelPadrao: nome,
+            responsavelSheAtualizadoEm: data.atualizadoEm || cached.responsavelSheAtualizadoEm,
+            responsavelSheAtualizadoPor: data.atualizadoPor || cached.responsavelSheAtualizadoPor
+          });
+        } catch {
+          // ignora erro de cache local
+        }
+        return {
+          sucesso: true,
+          responsavelSHE: nome,
+          atualizadoEm: data.atualizadoEm,
+          atualizadoPor: data.atualizadoPor
+        };
+      }
+      throw new Error(data?.erro || 'Resposta inválida ao consultar Responsável SHE.');
+    } catch (err: any) {
+      try {
+        const cached = await offlineStorage.getCachedStatus();
+        if (cached?.responsavelPadrao) {
+          return {
+            sucesso: true,
+            responsavelSHE: cached.responsavelPadrao,
+            atualizadoEm: cached.responsavelSheAtualizadoEm,
+            atualizadoPor: cached.responsavelSheAtualizadoPor
+          };
+        }
+      } catch {
+        // ignora
+      }
+      return {
+        sucesso: false,
+        responsavelSHE: 'Engenharia / SESMT',
+        erro: err?.message || 'Não foi possível consultar o Responsável SHE.'
+      };
+    }
+  },
+
+  async definirResponsavelSHE(nome: string): Promise<{
+    sucesso: boolean;
+    responsavelSHE?: string;
+    atualizadoEm?: string;
+    atualizadoPor?: string;
+    mensagem?: string;
+    erro?: string;
+  }> {
+    const nomeLimpo = String(nome || '').replace(/\s+/g, ' ').trim();
+    if (!nomeLimpo) {
+      return { sucesso: false, erro: 'Informe o nome do Responsável SHE pelo DDS.' };
+    }
+    if (nomeLimpo.length > 150) {
+      return { sucesso: false, erro: 'O nome deve ter no máximo 150 caracteres.' };
+    }
+
+    try {
+      const res = await postWithFallback({
+        acao: 'definirResponsavelSHE',
+        action: 'definirResponsavelSHE',
+        responsavelSHE: nomeLimpo
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        let erroHttp = `HTTP ${res.status}`;
+        try {
+          const parsedErr = JSON.parse(text);
+          erroHttp = parsedErr?.erro || parsedErr?.message || erroHttp;
+        } catch {
+          // ignora
+        }
+        return { sucesso: false, erro: erroHttp };
+      }
+
+      const data = JSON.parse(text);
+      if (!data || data.sucesso === false || data.success === false) {
+        return {
+          sucesso: false,
+          erro: data?.erro || data?.message || 'Acesso negado ou erro ao salvar Responsável SHE.'
+        };
+      }
+
+      const nomeConfirmado = String(data.responsavelSHE || data.responsavelPadrao || nomeLimpo).trim();
+      try {
+        const cached = (await offlineStorage.getCachedStatus()) || getFallbackStatus();
+        await offlineStorage.saveCachedStatus({
+          ...cached,
+          responsavelPadrao: nomeConfirmado,
+          responsavelSheAtualizadoEm: data.atualizadoEm,
+          responsavelSheAtualizadoPor: data.atualizadoPor
+        });
+      } catch {
+        // ignora erro de cache local
+      }
+
+      return {
+        sucesso: true,
+        responsavelSHE: nomeConfirmado,
+        atualizadoEm: data.atualizadoEm,
+        atualizadoPor: data.atualizadoPor,
+        mensagem: data.mensagem || 'Responsável SHE pelo DDS atualizado com sucesso.'
+      };
+    } catch (err: any) {
+      return {
+        sucesso: false,
+        erro: err?.message || 'Falha ao salvar Responsável SHE no servidor.'
+      };
     }
   },
 
@@ -1425,6 +1579,7 @@ export const api = {
         conteudo: item.conteudo || '',
         local: item.local || '',
         responsavel: item.responsavel || '',
+        carteira: normalizarCarteira(item.carteira || item.CARTEIRA),
         observacoes: item.observacoes || '',
         status: (item.status || 'pendente').toLowerCase() as any,
         encarregadoId: item.encarregadoId || '',
@@ -1493,6 +1648,7 @@ export const api = {
             conteudo: item.conteudo || '',
             local: item.local || '',
             responsavel: item.responsavel || '',
+            carteira: normalizarCarteira(item.carteira || item.CARTEIRA),
             observacoes: item.observacoes || '',
             status: (item.status || 'pendente').toLowerCase() as any,
             encarregadoId: item.encarregadoId || '',
@@ -1743,6 +1899,7 @@ export const api = {
       conteudo: string;
       local: string;
       responsavel: string;
+      carteira: CarteiraDDPS;
       observacoes?: string;
       encarregadoId?: string;
       encarregadoNome?: string;
@@ -1753,6 +1910,11 @@ export const api = {
     success: boolean;
     offline?: boolean;
   }> {
+    const carteiraNorm = normalizarCarteira(payload.carteira);
+    if (!carteiraNorm) {
+      throw new Error('Selecione a carteira do DDPS (Carteira Maior ou Carteira Menor).');
+    }
+
     const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
     // Se estiver sem conexão, gera DDS offline com ID único e salva localmente
@@ -1772,6 +1934,7 @@ export const api = {
         conteudo: payload.conteudo,
         local: payload.local,
         responsavel: payload.responsavel,
+        carteira: carteiraNorm,
         observacoes: payload.observacoes || '',
         status: 'pendente',
         syncStatus: 'pending',
@@ -1796,7 +1959,8 @@ export const api = {
       const res = await postWithFallback({
         acao: 'criarDDS',
         action: 'criarDDS',
-        ...payload
+        ...payload,
+        carteira: carteiraNorm
       });
 
       if (!res.ok) {
@@ -1834,6 +1998,7 @@ export const api = {
         conteudo: payload.conteudo,
         local: payload.local,
         responsavel: payload.responsavel,
+        carteira: carteiraNorm,
         observacoes: payload.observacoes || '',
         status: 'pendente',
         syncStatus: 'synced',
@@ -1868,6 +2033,7 @@ export const api = {
         conteudo: payload.conteudo,
         local: payload.local,
         responsavel: payload.responsavel,
+        carteira: carteiraNorm,
         observacoes: payload.observacoes || '',
         status: 'pendente',
         syncStatus: 'pending',
@@ -1897,6 +2063,7 @@ export const api = {
     conteudo?: string;
     local?: string;
     responsavel?: string;
+    carteira?: CarteiraDDPS | '';
     observacoes?: string;
     encarregadoId?: string;
     encarregadoNome?: string;
@@ -1937,6 +2104,10 @@ export const api = {
         if (dados.assinaturaEncarregado) existingDDS.assinaturaEncarregado = dados.assinaturaEncarregado;
         if (dados.encarregadoId) existingDDS.encarregadoId = dados.encarregadoId;
         if (dados.encarregadoNome) existingDDS.encarregadoNome = dados.encarregadoNome;
+        if (dados.carteira) {
+          const cNorm = normalizarCarteira(dados.carteira);
+          if (cNorm) existingDDS.carteira = cNorm;
+        }
         if (dados.horarioFinalizacao) existingDDS.horarioFinalizacao = dados.horarioFinalizacao;
         if (dados.dataFinalizacao) existingDDS.dataFinalizacao = dados.dataFinalizacao;
         if (dados.finalizedAt || dados.dataFinalizacao) existingDDS.finalizedAt = dados.finalizedAt || dados.dataFinalizacao;
@@ -2336,6 +2507,7 @@ export const api = {
       conteudo: string;
       local: string;
       responsavel: string;
+      carteira?: CarteiraDDPS;
       observacoes?: string;
       encarregadoId?: string;
       encarregadoNome?: string;
@@ -2358,9 +2530,15 @@ export const api = {
       );
 
     if (item) {
-      // Se alterou o encarregado, invalida a assinatura anterior localmente
-      if (payload.encarregadoId !== undefined && item.encarregadoId !== payload.encarregadoId) {
-        item.assinaturaEncarregado = payload.assinaturaEncarregado || '';
+      // Se alterou explicitamente entre dois encarregados com ID real e sem nova assinatura, invalida assinatura antiga
+      if (
+        payload.encarregadoId !== undefined &&
+        item.encarregadoId &&
+        payload.encarregadoId &&
+        item.encarregadoId !== payload.encarregadoId &&
+        !payload.assinaturaEncarregado
+      ) {
+        item.assinaturaEncarregado = '';
       } else if (payload.assinaturaEncarregado !== undefined) {
         item.assinaturaEncarregado = payload.assinaturaEncarregado;
       }
@@ -2371,6 +2549,7 @@ export const api = {
       );
       LocalDDSStorage
         .saveDDS(item);
+      await offlineStorage.saveDDS(item).catch(() => {});
     }
 
     try {
