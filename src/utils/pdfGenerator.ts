@@ -155,7 +155,8 @@ export interface CumulativeParticipant {
  * Organiza e acumula os dados dos DDS da semana de Segunda a Domingo (7 dias)
  */
 export async function carregarDadosSemanaAcumulados(
-  ddsSemana: DDS[]
+  ddsSemana: DDS[],
+  carteiraFiltro?: CarteiraDDPS
 ): Promise<{
   diasMapeados: DayDDSData[];
   participantesAcumulados: CumulativeParticipant[];
@@ -163,11 +164,13 @@ export async function carregarDadosSemanaAcumulados(
   const t1 = performance.now();
   console.log('[PERF PDF] T1: Chamada backend iniciada');
 
+  const carteiraNorm = carteiraFiltro ? normalizarCarteira(carteiraFiltro) : '';
   let funcionariosAtivos: any[] = [];
   let allDDS: Array<DDS & { participantes?: Participante[] }> = [];
 
   const semanaId = ddsSemana.find((d) => d.semanaId)?.semanaId || '';
   const ddsIds = ddsSemana.map((d) => d.idDDS).filter(Boolean);
+  const ddsIdsSet = new Set(ddsIds.map((id) => String(id).trim()));
 
   let usouAgregado = false;
 
@@ -208,6 +211,13 @@ export async function carregarDadosSemanaAcumulados(
         const map = new Map<string, DDS>();
         allDDS.forEach((d) => map.set(d.idDDS, d));
         serverList.forEach((d) => {
+          // Nunca incorpora registros fora da lista/carteira solicitada
+          if (ddsIdsSet.size > 0 && !ddsIdsSet.has(String(d.idDDS || '').trim())) {
+            return;
+          }
+          if (carteiraNorm && normalizarCarteira(d.carteira) !== carteiraNorm) {
+            return;
+          }
           if (!map.has(d.idDDS)) {
             map.set(d.idDDS, d);
           } else {
@@ -215,6 +225,7 @@ export async function carregarDadosSemanaAcumulados(
             map.set(d.idDDS, {
               ...d,
               ...localItem,
+              carteira: localItem?.carteira || d.carteira || '',
               local: (localItem?.local && localItem.local.trim() !== '') ? localItem.local : (d.local || '')
             });
           }
@@ -224,6 +235,23 @@ export async function carregarDadosSemanaAcumulados(
     } catch (err) {
       console.warn('[PDF] Erro ao sincronizar lista completa de DDS:', err);
     }
+  }
+
+  // Garante separação absoluta: mantém somente os registros pertencentes à rodada/carteira solicitada
+  if (ddsIdsSet.size > 0) {
+    const filtradosPorId = allDDS.filter((d) => ddsIdsSet.has(String(d.idDDS || '').trim()));
+    allDDS = filtradosPorId;
+  }
+  if (carteiraNorm) {
+    const localMap = new Map<string, DDS>();
+    ddsSemana.forEach((d) => localMap.set(String(d.idDDS || '').trim(), d));
+    allDDS = allDDS.filter((d) => {
+      const cRemoto = normalizarCarteira(d.carteira);
+      if (cRemoto) return cRemoto === carteiraNorm;
+      const cLocal = normalizarCarteira(localMap.get(String(d.idDDS || '').trim())?.carteira);
+      // Preserva registros legados apenas se foram passados explicitamente no modo individual
+      return cLocal === carteiraNorm || (ddsIdsSet.size === 1 && ddsIdsSet.has(String(d.idDDS || '').trim()));
+    });
   }
 
   // Ordena os funcionários ativos por nome para manter uma ordem completamente estável
@@ -476,7 +504,562 @@ function drawEmociogramaIcon(
 }
 
 /**
- * Gera e realiza o download do PDF da Folha Semanal de DDPS EXATAMENTE conforme a imagem de referência
+ * Renderiza 1 página A4 Paisagem fiel ao modelo oficial DDPS
+ * (cabeçalho equilibrado, Emociograma/Legenda sem sobreposição,
+ *  texto "REGULAR" completo, programação de 7 dias, 20+ colaboradores,
+ *  assinaturas diárias e observação em uma única página).
+ */
+export function desenharFolhaSemanalOficial(
+  doc: jsPDF,
+  params: {
+    status: DDPSStatus | null;
+    ddsSemanaCarteira: DDS[];
+    diasMapeados: DayDDSData[];
+    participantesAcumulados: CumulativeParticipant[];
+    carteiraNorm: CarteiraDDPS;
+    rodadaIdx?: number;
+    totalRodadas?: number;
+    observacaoExtra?: string;
+  }
+): void {
+  const {
+    status,
+    ddsSemanaCarteira,
+    diasMapeados,
+    participantesAcumulados,
+    carteiraNorm,
+    rodadaIdx = 0,
+    totalRodadas = 1,
+    observacaoExtra = ''
+  } = params;
+
+  const pageWidth = doc.internal.pageSize.getWidth(); // 297mm
+  const pageHeight = doc.internal.pageSize.getHeight(); // 210mm
+  const marginLeft = 6;
+  const marginTop = 4.5;
+  const marginBottom = 5;
+  const contentWidth = pageWidth - marginLeft * 2; // 285mm
+
+  // 1. TÍTULO SUPERIOR PRINCIPAL (Barra superior)
+  const titleH = 6.0;
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.35);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(marginLeft, marginTop, contentWidth, titleH, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(0, 0, 0);
+  doc.text('DDPS - DIÁLOGO DIÁRIO PARTICIPATIVO DE SEGURANÇA', marginLeft + contentWidth / 2, marginTop + 4.3, {
+    align: 'center'
+  });
+
+  // 2. CABEÇALHO DIVIDIDO EM 2 BLOCOS (Metadados à esquerda e Emociograma/Legenda à direita)
+  const headerY = marginTop + titleH;
+  const headerH = 29.0; // Exatamente igual à soma das linhas do bloco direito (4.2 + 5.6*3 + 3.5 + 4.5)
+  const leftColW = 180;
+  const rightColW = contentWidth - leftColW; // 105mm
+
+  // Retângulo do Bloco Esquerdo
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.3);
+  doc.rect(marginLeft, headerY, leftColW, headerH, 'FD');
+
+  // 3 linhas iguais ocupando 100% da altura do bloco esquerdo (sem faixa vazia)
+  const leftRowH = headerH / 3;
+  const row1Y = headerY;
+  const row2Y = headerY + leftRowH;
+  const row3Y = headerY + leftRowH * 2;
+  doc.line(marginLeft, row2Y, marginLeft + leftColW, row2Y);
+  doc.line(marginLeft, row3Y, marginLeft + leftColW, row3Y);
+
+  const midLeftX = marginLeft + 94;
+  doc.line(midLeftX, headerY, midLeftX, headerY + headerH);
+
+  const intervalo = obterIntervaloSemana(status, ddsSemanaCarteira);
+  const contratada = String((status as any)?.empresa || (status as any)?.contratada || '').trim();
+  const subcontratada = String((status as any)?.subcontratada || '').trim();
+  const semanaTexto = `${intervalo.dataInicioStr} a ${intervalo.dataFimStr}`;
+
+  // Busca o LOCAL apenas entre os registros da carteira selecionada
+  let localStr = '';
+  for (const d of diasMapeados) {
+    if (d.dds?.local && d.dds.local.trim() !== '') {
+      localStr = d.dds.local.trim();
+      break;
+    }
+  }
+  if (!localStr) {
+    for (const d of ddsSemanaCarteira) {
+      if (d?.local && d.local.trim() !== '') {
+        localStr = d.local.trim();
+        break;
+      }
+    }
+  }
+  const ddsComResp = diasMapeados.find((d) => Boolean(d.dds?.responsavel))?.dds;
+  const responsavelSHE = String(ddsComResp?.responsavel || status?.responsavelPadrao || 'Não informado').trim();
+
+  const textInCell = (label: string, value: string, x: number, yBase: number, maxW: number, boldValue = false) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(0, 0, 0);
+    doc.text(label, x, yBase);
+    const labelW = doc.getTextWidth(label) + 1.2;
+    const availW = Math.max(8, maxW - labelW);
+    doc.setFont('helvetica', boldValue ? 'bold' : 'normal');
+    doc.setFontSize(7.3);
+    const clipped = doc.splitTextToSize(value || '', availW)[0] || '';
+    if (clipped) {
+      doc.text(clipped, x + labelW, yBase);
+    }
+  };
+
+  const leftHalfMaxW = 94 - 4;
+  const rightHalfMaxW = leftColW - 94 - 4;
+  const metaOffsetY = leftRowH / 2 + 1.1;
+
+  // Linha 1: Contratada / Sub-Contratada
+  textInCell('Contratada:', contratada, marginLeft + 2, row1Y + metaOffsetY, leftHalfMaxW, true);
+  textInCell('Sub-Contratada:', subcontratada, midLeftX + 2, row1Y + metaOffsetY, rightHalfMaxW, false);
+
+  // Linha 2: Semana / Local
+  textInCell('Semana:', semanaTexto, marginLeft + 2, row2Y + metaOffsetY, leftHalfMaxW, false);
+  textInCell('Local:', localStr, midLeftX + 2, row2Y + metaOffsetY, rightHalfMaxW, false);
+
+  // Linha 3: Responsável SHE / Carteira
+  textInCell('Responsável SHE:', responsavelSHE, marginLeft + 2, row3Y + metaOffsetY, leftHalfMaxW, true);
+  textInCell('Carteira:', carteiraNorm, midLeftX + 2, row3Y + metaOffsetY, rightHalfMaxW, true);
+
+  // BLOCO DIREITO: QUADRO DO EMOCIOGRAMA E LEGENDA
+  const rightX = marginLeft + leftColW;
+  const emHeaderH = 4.2;
+  const emRowH = 5.6;
+  const legHeaderH = 3.5;
+  const legRowH = 4.5;
+  const labelColW = 19.5; // Largura suficiente para "REGULAR" completo
+
+  const emRow1Y = headerY + emHeaderH;
+  const emRow2Y = emRow1Y + emRowH;
+  const emRow3Y = emRow2Y + emRowH;
+  const legHeaderY = emRow3Y + emRowH;
+  const legRowY = legHeaderY + legHeaderH;
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX, headerY, rightColW, headerH, 'FD');
+
+  // Título Emociograma
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX, headerY, rightColW, emHeaderH, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Emociograma', rightX + rightColW / 2, headerY + 3.0, { align: 'center' });
+
+  // Linha 1: BOM
+  doc.setFillColor(220, 252, 231);
+  doc.rect(rightX, emRow1Y, labelColW, emRowH, 'FD');
+  drawEmociogramaIcon(doc, 'BOM', rightX + 3.2, emRow1Y + emRowH / 2, 1.7, false);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('BOM', rightX + 6.5, emRow1Y + emRowH / 2 + 1.0);
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX + labelColW, emRow1Y, rightColW - labelColW, emRowH, 'FD');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.1);
+  doc.text(
+    'O empregado está apto para praticar suas atividades diárias.',
+    rightX + labelColW + 1.5,
+    emRow1Y + emRowH / 2 + 0.9
+  );
+
+  // Linha 2: REGULAR (texto completo sem corte)
+  doc.setFillColor(254, 249, 195);
+  doc.rect(rightX, emRow2Y, labelColW, emRowH, 'FD');
+  drawEmociogramaIcon(doc, 'REGULAR', rightX + 3.2, emRow2Y + emRowH / 2, 1.7, false);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(5.7);
+  doc.text('REGULAR', rightX + 6.2, emRow2Y + emRowH / 2 + 0.95);
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX + labelColW, emRow2Y, rightColW - labelColW, emRowH, 'FD');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(4.4);
+  const regLines = doc.splitTextToSize(
+    'O supervisor/encarregado deverá conversar com o empregado. Em caso extremo, o empregado não deve executar a atividade, e deve ser remanejado para outra atividade.',
+    rightColW - labelColW - 2.5
+  );
+  doc.text(regLines.slice(0, 2), rightX + labelColW + 1.5, emRow2Y + 2.3);
+
+  // Linha 3: RUIM
+  doc.setFillColor(254, 226, 226);
+  doc.rect(rightX, emRow3Y, labelColW, emRowH, 'FD');
+  drawEmociogramaIcon(doc, 'RUIM', rightX + 3.2, emRow3Y + emRowH / 2, 1.7, false);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.2);
+  doc.text('RUIM', rightX + 6.5, emRow3Y + emRowH / 2 + 1.0);
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX + labelColW, emRow3Y, rightColW - labelColW, emRowH, 'FD');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(4.4);
+  const ruimLines = doc.splitTextToSize(
+    'Precisa de orientação e acompanhamento. Não deve executar a atividade, e deve ser encaminhado ao serviço médico/assistente social.',
+    rightColW - labelColW - 2.5
+  );
+  doc.text(ruimLines.slice(0, 2), rightX + labelColW + 1.5, emRow3Y + 2.3);
+
+  // Linha 4: Legenda (100% visível dentro de headerH = 29.0mm)
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX, legHeaderY, rightColW, legHeaderH, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(5.8);
+  doc.text('Legenda', rightX + rightColW / 2, legHeaderY + 2.5, { align: 'center' });
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX, legRowY, rightColW, legRowH, 'FD');
+
+  const legendaItens: Array<[string, string]> = [
+    ['AT', 'ATESTADO'],
+    ['FA', 'FALTA'],
+    ['FE', 'FÉRIAS'],
+    ['FO', 'FOLGA'],
+    ['DE', 'DESLIGADO']
+  ];
+  const legCellW = rightColW / legendaItens.length;
+  legendaItens.forEach(([sigla, desc], idx) => {
+    const cx = rightX + idx * legCellW + 1.8;
+    const cy = legRowY + 3.0;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.0);
+    doc.text(sigla, cx, cy);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(4.8);
+    doc.text(desc, cx + 4.3, cy);
+  });
+
+  // 3. TABELA DE DIAS / TEMA / CONTEÚDO PROGRAMÁTICO
+  const progTableY = headerY + headerH; // 39.5mm — sem nenhuma sobreposição com Legenda
+  const diaColW = 27;
+  const temaColW = 70;
+  const conteudoColW = contentWidth - diaColW - temaColW; // 188mm
+  const progRowH = 4.0;
+
+  // Cabeçalho da tabela de programação semanal
+  doc.setFillColor(255, 255, 255);
+  doc.setLineWidth(0.3);
+  doc.rect(marginLeft, progTableY, contentWidth, progRowH, 'FD');
+  doc.line(marginLeft + diaColW, progTableY, marginLeft + diaColW, progTableY + progRowH * 8);
+  doc.line(marginLeft + diaColW + temaColW, progTableY, marginLeft + diaColW + temaColW, progTableY + progRowH * 8);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.5);
+  doc.text('DIA', marginLeft + diaColW / 2, progTableY + 2.8, { align: 'center' });
+  doc.text('TEMA', marginLeft + diaColW + temaColW / 2, progTableY + 2.8, { align: 'center' });
+  doc.text(
+    'CONTEÚDO PROGRAMÁTICO (de acordo com as atividades a serem desenvolvidas)',
+    marginLeft + diaColW + temaColW + conteudoColW / 2,
+    progTableY + 2.8,
+    { align: 'center' }
+  );
+
+  // 7 Linhas correspondentes aos 7 dias da semana
+  diasMapeados.forEach((d, idx) => {
+    const rowY = progTableY + progRowH * (idx + 1);
+    doc.rect(marginLeft, rowY, contentWidth, progRowH);
+    doc.line(marginLeft + diaColW, rowY, marginLeft + diaColW, rowY + progRowH);
+    doc.line(marginLeft + diaColW + temaColW, rowY, marginLeft + diaColW + temaColW, rowY + progRowH);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.9);
+    doc.text(d.dia.nome, marginLeft + diaColW / 2, rowY + 2.75, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.3);
+
+    const tema = String(d.dds?.tema || '').replace(/\s+/g, ' ').trim();
+    const conteudo = String(d.dds?.conteudo || '').replace(/\s+/g, ' ').trim();
+
+    if (tema) {
+      doc.text(doc.splitTextToSize(tema, temaColW - 3)[0] || '', marginLeft + diaColW + 1.5, rowY + 2.75);
+    }
+    if (conteudo) {
+      doc.text(
+        doc.splitTextToSize(conteudo, conteudoColW - 3)[0] || '',
+        marginLeft + diaColW + temaColW + 1.5,
+        rowY + 2.75
+      );
+    }
+  });
+
+  // 4. TABELA PRINCIPAL DE COLABORADORES E EMOCIOGRAMA SEMANAL
+  const partTableY = progTableY + progRowH * 8; // 71.5mm
+  const numColW = 6.5;
+  const nomeColW = 59.5;
+  const diasTotalW = contentWidth - numColW - nomeColW; // 219mm
+  const diaBlockW = diasTotalW / 7; // ~31.2857mm por dia
+  const emoColW = 4.2; // 3 colunas = 12.6mm
+  const rubricaColW = diaBlockW - emoColW * 3; // ~18.6857mm
+
+  const headH1 = 4.0;
+  const headH2 = 3.8;
+  const headH3 = 3.8;
+  const headH4 = 5.2;
+  const totalHeadH = headH1 + headH2 + headH3 + headH4; // 16.8mm
+
+  doc.setFillColor(255, 255, 255);
+  doc.rect(marginLeft, partTableY, contentWidth, totalHeadH, 'FD');
+  doc.rect(marginLeft, partTableY, numColW, totalHeadH);
+  doc.rect(marginLeft + numColW, partTableY, nomeColW, totalHeadH);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.text('N°', marginLeft + numColW / 2, partTableY + totalHeadH / 2 + 1, { align: 'center' });
+  doc.text('NOME', marginLeft + numColW + nomeColW / 2, partTableY + totalHeadH / 2 + 1, { align: 'center' });
+
+  diasMapeados.forEach((d, idx) => {
+    const diaX = marginLeft + numColW + nomeColW + idx * diaBlockW;
+
+    // Linha 1: Nome do Dia
+    doc.rect(diaX, partTableY, diaBlockW, headH1);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.6);
+    doc.text(d.dia.diaCurto, diaX + diaBlockW / 2, partTableY + 2.8, { align: 'center' });
+
+    // Linha 2: DATA
+    const h2Y = partTableY + headH1;
+    doc.rect(diaX, h2Y, diaBlockW, headH2);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.2);
+    doc.text('DATA:', diaX + 1.4, h2Y + 2.7);
+    doc.setFont('helvetica', 'normal');
+    const dataStr = d.dds?.data ? formatarDataApenas(d.dds.data) : intervalo.datasDias[idx];
+    doc.text(dataStr, diaX + 9.8, h2Y + 2.7);
+
+    // Linha 3: HORA
+    const h3Y = h2Y + headH2;
+    doc.rect(diaX, h3Y, diaBlockW, headH3);
+    doc.setFont('helvetica', 'bold');
+    doc.text('HORA:', diaX + 1.4, h3Y + 2.7);
+    doc.setFont('helvetica', 'normal');
+    const horaStr = d.dds?.horario ? formatarHoraApenas(d.dds.horario) : '########';
+    doc.text(horaStr, diaX + 9.8, h3Y + 2.7);
+
+    // Linha 4: Como estou me sentindo? / Rubrica
+    const h4Y = h3Y + headH3;
+    const emoBlockW = emoColW * 3;
+    doc.rect(diaX, h4Y, emoBlockW, headH4);
+    doc.rect(diaX + emoBlockW, h4Y, rubricaColW, headH4);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(4.2);
+    doc.text('Como estou', diaX + emoBlockW / 2, h4Y + 2.2, { align: 'center' });
+    doc.text('me sentindo?', diaX + emoBlockW / 2, h4Y + 4.1, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.2);
+    doc.text('Rubrica', diaX + emoBlockW + rubricaColW / 2, h4Y + 3.3, { align: 'center' });
+  });
+
+  // LINHAS DOS COLABORADORES (mínimo 20; auto-ajuste se >20 para manter em 1 única página A4 paisagem)
+  const encRowH = 11.5;
+  const obsRowH = 6.0;
+  const bodyStartY = partTableY + totalHeadH; // 88.3mm
+  const totalRows = Math.max(20, participantesAcumulados.length);
+  const maxBodyH = pageHeight - marginBottom - bodyStartY - encRowH - obsRowH;
+  const partRowH = Math.min(4.95, maxBodyH / totalRows);
+  const iconRadius = Math.min(1.42, partRowH * 0.31);
+  const textFontSize = Math.min(5.8, Math.max(4.4, partRowH * 1.15));
+
+  for (let rowIdx = 0; rowIdx < totalRows; rowIdx++) {
+    const rowY = bodyStartY + rowIdx * partRowH;
+    const part = participantesAcumulados[rowIdx];
+    const rowTextY = rowY + partRowH / 2 + textFontSize * 0.14;
+
+    // Coluna N°
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.25);
+    doc.rect(marginLeft, rowY, numColW, partRowH);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(Math.min(6.0, textFontSize));
+    doc.setTextColor(0, 0, 0);
+    doc.text(String(rowIdx + 1), marginLeft + numColW / 2, rowTextY, { align: 'center' });
+
+    // Coluna NOME (clipado para nunca vazar para o domingo)
+    doc.rect(marginLeft + numColW, rowY, nomeColW, partRowH);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(textFontSize);
+    if (part) {
+      const nomeClip = doc.splitTextToSize(part.nome.toUpperCase(), nomeColW - 2.6)[0] || '';
+      doc.text(nomeClip, marginLeft + numColW + 1.5, rowTextY);
+    }
+
+    // Colunas dos 7 dias
+    diasMapeados.forEach((_, diaIdx) => {
+      const diaX = marginLeft + numColW + nomeColW + diaIdx * diaBlockW;
+      const emoBlockX = diaX;
+      const rubricaX = diaX + emoColW * 3;
+
+      const reg = part ? part.dias[diaIdx] : undefined;
+      const isAusente = Boolean(reg && reg.ausente);
+      const isPresent = Boolean(reg && reg.presente && !isAusente);
+      const emo = isPresent ? (reg.emociograma || 'BOM') : '';
+
+      // BOM (Verde)
+      doc.setFillColor(220, 252, 231);
+      doc.rect(emoBlockX, rowY, emoColW, partRowH, 'FD');
+      drawEmociogramaIcon(
+        doc,
+        'BOM',
+        emoBlockX + emoColW / 2,
+        rowY + partRowH / 2,
+        iconRadius,
+        isPresent && emo === 'BOM'
+      );
+
+      // REGULAR (Amarelo)
+      doc.setFillColor(254, 249, 195);
+      doc.rect(emoBlockX + emoColW, rowY, emoColW, partRowH, 'FD');
+      drawEmociogramaIcon(
+        doc,
+        'REGULAR',
+        emoBlockX + emoColW * 1.5,
+        rowY + partRowH / 2,
+        iconRadius,
+        isPresent && (emo === 'REGULAR' || emo === 'REGULA' || emo === 'REG')
+      );
+
+      // RUIM (Vermelho)
+      doc.setFillColor(254, 226, 226);
+      doc.rect(emoBlockX + emoColW * 2, rowY, emoColW, partRowH, 'FD');
+      drawEmociogramaIcon(
+        doc,
+        'RUIM',
+        emoBlockX + emoColW * 2.5,
+        rowY + partRowH / 2,
+        iconRadius,
+        isPresent && emo === 'RUIM'
+      );
+
+      // Rubrica
+      doc.setFillColor(255, 255, 255);
+      doc.rect(rubricaX, rowY, rubricaColW, partRowH, 'FD');
+
+      if (isAusente) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(4.7);
+        doc.setTextColor(180, 0, 0);
+        const txtMotivo = sanitizeMotivoAusencia(reg?.motivoAusencia) || 'Ausente';
+        const line = doc.splitTextToSize(txtMotivo, rubricaColW - 0.8)[0] || txtMotivo;
+        doc.text(line, rubricaX + rubricaColW / 2, rowTextY, { align: 'center' });
+        doc.setTextColor(0, 0, 0);
+      } else if (isPresent) {
+        if (reg.assinatura && reg.assinatura.startsWith('data:image')) {
+          try {
+            doc.addImage(
+              reg.assinatura,
+              'PNG',
+              rubricaX + 1.0,
+              rowY + 0.35,
+              rubricaColW - 2.0,
+              Math.max(1.2, partRowH - 0.7)
+            );
+          } catch {
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(5);
+            doc.text('Assinado', rubricaX + rubricaColW / 2, rowTextY, { align: 'center' });
+          }
+        } else {
+          // Desenha check vetorial (Helvetica WinAnsi não suporta o glifo Unicode '✓')
+          const cx = rubricaX + rubricaColW / 2;
+          const cy = rowY + partRowH / 2;
+          doc.setDrawColor(22, 101, 52);
+          doc.setLineWidth(0.35);
+          doc.line(cx - 1.1, cy + 0.05, cx - 0.35, cy + 0.85);
+          doc.line(cx - 0.35, cy + 0.85, cx + 1.15, cy - 0.85);
+          doc.setDrawColor(0, 0, 0);
+          doc.setLineWidth(0.2);
+        }
+      }
+    });
+  }
+
+  // 5. RODAPÉ: ASSINATURA DO ENCARREGADO RESPONSÁVEL PELO DDS (7 dias)
+  const encRowY = bodyStartY + totalRows * partRowH;
+  doc.setLineWidth(0.3);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(marginLeft, encRowY, numColW + nomeColW, encRowH, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.0);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Assinatura do responsável pelo DDS', marginLeft + 2.2, encRowY + encRowH / 2 + 1.0);
+
+  diasMapeados.forEach((d, diaIdx) => {
+    const diaX = marginLeft + numColW + nomeColW + diaIdx * diaBlockW;
+    doc.setFillColor(255, 255, 255);
+    doc.rect(diaX, encRowY, diaBlockW, encRowH, 'FD');
+
+    const nomeRespDDS = d.dds?.encarregadoNome ? String(d.dds.encarregadoNome).trim() : '';
+    if (nomeRespDDS) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(4.7);
+      doc.setTextColor(55, 55, 55);
+      const nomeLinha = doc.splitTextToSize(nomeRespDDS, diaBlockW - 2.2)[0] || nomeRespDDS;
+      doc.text(nomeLinha, diaX + diaBlockW / 2, encRowY + 2.7, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.0);
+    doc.text('Ass:', diaX + 1.3, encRowY + 7.9);
+
+    if (d.dds && d.dds.assinaturaEncarregado && String(d.dds.assinaturaEncarregado).startsWith('data:image')) {
+      try {
+        doc.addImage(
+          String(d.dds.assinaturaEncarregado),
+          'PNG',
+          diaX + 6.4,
+          encRowY + 3.2,
+          diaBlockW - 7.8,
+          encRowH - 4.0
+        );
+      } catch (err) {
+        console.warn(`[PDF] Erro ao renderizar assinatura encarregado do dia ${diaIdx}:`, err);
+      }
+    }
+  });
+
+  // 6. LINHA DE OBSERVAÇÃO
+  const obsRowY = encRowY + encRowH;
+  doc.setFillColor(255, 255, 255);
+  doc.rect(marginLeft, obsRowY, contentWidth, obsRowH, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Observação:', marginLeft + 2.2, obsRowY + 3.9);
+
+  if (observacaoExtra && observacaoExtra.trim()) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.3);
+    const maxObsW = totalRodadas > 1 ? contentWidth - 46 : contentWidth - 20;
+    const obsLine = doc.splitTextToSize(observacaoExtra.replace(/\s+/g, ' ').trim(), maxObsW)[0] || '';
+    doc.text(obsLine, marginLeft + 17.5, obsRowY + 3.9);
+  }
+
+  if (totalRodadas > 1) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.5);
+    doc.setTextColor(90, 90, 90);
+    doc.text(`Folha ${rodadaIdx + 1} de ${totalRodadas}`, marginLeft + contentWidth - 2.2, obsRowY + 3.9, { align: 'right' });
+    doc.setTextColor(0, 0, 0);
+  }
+}
+
+/**
+ * Gera e realiza o download do PDF da Folha Semanal de DDPS no modelo oficial A4 Paisagem
  */
 export async function gerarPDFSemanalDDPS(
   status: DDPSStatus | null,
@@ -496,7 +1079,7 @@ export async function gerarPDFSemanalDDPS(
   const t0 = performance.now();
   console.log('[PERF PDF] T0: Início da geração do PDF - Carteira:', carteiraNorm);
 
-  // Agrupa múltiplos DDPS do mesmo dia em rodadas (páginas) separadas para nunca descartar registros
+  // Agrupa múltiplos DDPS do mesmo dia em folhas A4 paisagem independentes (nunca mistura nem quebra tabelas)
   const obterIndiceDia = (d: DDS): number => {
     if (d.diaSemanaNumero !== undefined && d.diaSemanaNumero !== null && !isNaN(Number(d.diaSemanaNumero))) {
       const n = Number(d.diaSemanaNumero);
@@ -551,531 +1134,24 @@ export async function gerarPDFSemanalDDPS(
   const t5 = performance.now();
   for (let rodadaIdx = 0; rodadaIdx < rodadas.length; rodadaIdx++) {
     if (rodadaIdx > 0) doc.addPage();
-    const { diasMapeados, participantesAcumulados } = await carregarDadosSemanaAcumulados(rodadas[rodadaIdx]);
+    const { diasMapeados, participantesAcumulados } = await carregarDadosSemanaAcumulados(
+      rodadas[rodadaIdx],
+      carteiraNorm
+    );
     if (rodadaIdx === 0) {
       console.log(`[PERF PDF] T5: Dados recebidos pelo frontend e montados, iniciando jsPDF (${(performance.now() - t0).toFixed(2)}ms total)`);
     }
 
-  const pageWidth = doc.internal.pageSize.getWidth(); // 297mm
-  const pageHeight = doc.internal.pageSize.getHeight(); // 210mm
-  const marginLeft = 6;
-  const marginTop = 5;
-  const contentWidth = pageWidth - marginLeft * 2; // 285mm
-
-  const ddsReferencia = diasMapeados.find((d) => Boolean(d.dds))?.dds;
-
-  // 1. TÍTULO SUPERIOR PRINCIPAL (Barra superior)
-  const titleH = 5.5;
-  doc.setDrawColor(0, 0, 0);
-  doc.setLineWidth(0.4);
-  doc.setFillColor(255, 255, 255);
-  doc.rect(marginLeft, marginTop, contentWidth, titleH, 'FD');
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
-  doc.setTextColor(0, 0, 0);
-  doc.text('DDPS - DIÁLOGO DIÁRIO PARTICIPATIVO DE SEGURANÇA', marginLeft + contentWidth / 2, marginTop + 4, {
-    align: 'center'
-  });
-
-  // 2. CABEÇALHO DIVIDIDO EM 2 BLOCOS (Metadados à esquerda e Emociograma/Legenda à direita)
-  const headerY = marginTop + titleH;
-  const headerH = 24.5;
-  const leftColW = 182; // Largura do bloco de dados
-  const rightColW = contentWidth - leftColW; // 103mm para o bloco de Emociograma
-
-  // Retângulo do Bloco Esquerdo
-  doc.rect(marginLeft, headerY, leftColW, headerH);
-
-  // Divisões internas do Bloco Esquerdo
-  const row1Y = headerY;
-  const row2Y = headerY + 6.1;
-  const row3Y = headerY + 12.2;
-  const row4Y = headerY + 18.3;
-
-  doc.line(marginLeft, row2Y, marginLeft + leftColW, row2Y);
-  doc.line(marginLeft, row3Y, marginLeft + leftColW, row3Y);
-  doc.line(marginLeft, row4Y, marginLeft + leftColW, row4Y);
-
-  // Linhas verticais do bloco esquerdo
-  const midLeftX = marginLeft + 96;
-  doc.line(midLeftX, row1Y, midLeftX, row4Y);
-
-  const intervalo = obterIntervaloSemana(status, ddsSemanaCarteira);
-  const contratada = (status as any)?.empresa || (status as any)?.contratada || '';
-  const subcontratada = (status as any)?.subcontratada || '';
-  const semanaTexto = `${intervalo.dataInicioStr} a ${intervalo.dataFimStr}`;
-  
-  // Busca o LOCAL do DDS apenas entre os registros da carteira selecionada
-  let localStr = '';
-  for (const d of diasMapeados) {
-    if (d.dds?.local && d.dds.local.trim() !== '') {
-      localStr = d.dds.local.trim();
-      break;
-    }
-  }
-  if (!localStr) {
-    for (const d of ddsSemanaCarteira) {
-      if (d?.local && d.local.trim() !== '') {
-        localStr = d.local.trim();
-        break;
-      }
-    }
-  }
-  const ddsComResp = diasMapeados.find((d) => Boolean(d.dds?.responsavel))?.dds;
-  const responsavelSHE = ddsComResp?.responsavel || status?.responsavelPadrao || 'Não informado';
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.setTextColor(0, 0, 0);
-
-  // Linha 1: Contratada / Sub-Contratada
-  doc.text('Contratada: ', marginLeft + 2, row1Y + 4.2);
-  doc.setFont('helvetica', 'bold');
-  doc.text(contratada, marginLeft + 20, row1Y + 4.2);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('Sub-Contratada: ', midLeftX + 2, row1Y + 4.2);
-  doc.setFont('helvetica', 'normal');
-  doc.text(subcontratada, midLeftX + 25, row1Y + 4.2);
-
-  // Linha 2: Semana / Local
-  doc.setFont('helvetica', 'bold');
-  doc.text('Semana: ', marginLeft + 2, row2Y + 4.2);
-  doc.setFont('helvetica', 'normal');
-  doc.text(semanaTexto, marginLeft + 16, row2Y + 4.2);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('Local: ', midLeftX + 2, row2Y + 4.2);
-  doc.setFont('helvetica', 'normal');
-  doc.text(localStr, midLeftX + 13, row2Y + 4.2);
-
-  // Linha 3: Responsável SHE | Carteira
-  doc.setFont('helvetica', 'bold');
-  doc.text('Responsável SHE: ', marginLeft + 2, row3Y + 4.2);
-  doc.setFont('helvetica', 'bold');
-  doc.text(responsavelSHE, marginLeft + 28, row3Y + 4.2);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('Carteira: ', midLeftX + 2, row3Y + 4.2);
-  doc.setFont('helvetica', 'bold');
-  doc.text(carteiraNorm, midLeftX + 16, row3Y + 4.2);
-
-  // BLOCO DIREITO: QUADRO DO EMOCIOGRAMA E LEGENDA
-  const rightX = marginLeft + leftColW;
-  doc.rect(rightX, headerY, rightColW, headerH);
-
-  // Linhas do bloco direito
-  const emHeaderH = 4.2;
-  const emRowH = 5.2;
-  const legHeaderH = 4.0;
-  const legRowH = 5.9;
-
-  const emRow1Y = headerY + emHeaderH;
-  const emRow2Y = emRow1Y + emRowH;
-  const emRow3Y = emRow2Y + emRowH;
-  const legRowY = emRow3Y + legHeaderH;
-
-  // Título Emociograma
-  doc.setFillColor(255, 255, 255);
-  doc.rect(rightX, headerY, rightColW, emHeaderH, 'FD');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.text('Emociograma', rightX + rightColW / 2, headerY + 3.1, { align: 'center' });
-
-  // Linha 1: BOM
-  doc.setFillColor(220, 252, 231); // Verde claro
-  doc.rect(rightX, emRow1Y, 17, emRowH, 'FD');
-  drawEmociogramaIcon(doc, 'BOM', rightX + 3.5, emRow1Y + 2.6, 1.8, false);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.5);
-  doc.setTextColor(0, 0, 0);
-  doc.text('BOM', rightX + 8, emRow1Y + 3.4);
-
-  doc.setFillColor(255, 255, 255);
-  doc.rect(rightX + 17, emRow1Y, rightColW - 17, emRowH, 'FD');
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(5.2);
-  doc.text('O empregado está apto para praticar suas atividades diárias.', rightX + 18.5, emRow1Y + 3.4);
-
-  // Linha 2: REGULAR
-  doc.setFillColor(254, 249, 195); // Amarelo claro
-  doc.rect(rightX, emRow2Y, 17, emRowH, 'FD');
-  drawEmociogramaIcon(doc, 'REGULAR', rightX + 3.5, emRow2Y + 2.6, 1.8, false);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(5.8);
-  doc.text('REGULA', rightX + 7, emRow2Y + 3.4);
-
-  doc.setFillColor(255, 255, 255);
-  doc.rect(rightX + 17, emRow2Y, rightColW - 17, emRowH, 'FD');
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(4.3);
-  doc.text(
-    'O supervisor/encarregado deverá conversar com o empregado. Em caso extremo, o',
-    rightX + 18.5,
-    emRow2Y + 2.2
-  );
-  doc.text(
-    'empregado não deve executar a atividade, e deve ser remanejado para outra atividade.',
-    rightX + 18.5,
-    emRow2Y + 4.2
-  );
-
-  // Linha 3: RUIM
-  doc.setFillColor(254, 226, 226); // Vermelho claro
-  doc.rect(rightX, emRow3Y, 17, emRowH, 'FD');
-  drawEmociogramaIcon(doc, 'RUIM', rightX + 3.5, emRow3Y + 2.6, 1.8, false);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.5);
-  doc.text('RUIM', rightX + 7.5, emRow3Y + 3.4);
-
-  doc.setFillColor(255, 255, 255);
-  doc.rect(rightX + 17, emRow3Y, rightColW - 17, emRowH, 'FD');
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(4.3);
-  doc.text(
-    'Precisa de orientação e acompanhamento. Não deve executar a atividade, e deve ser',
-    rightX + 18.5,
-    emRow3Y + 2.2
-  );
-  doc.text('encaminhado ao serviço médico/assistente social.', rightX + 18.5, emRow3Y + 4.2);
-
-  // Linha 4: Legenda
-  doc.setFillColor(255, 255, 255);
-  doc.rect(rightX, emRow3Y + emRowH, rightColW, legHeaderH + legRowH, 'FD');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6);
-  doc.text('Legenda', rightX + rightColW / 2, emRow3Y + emRowH + 2.8, { align: 'center' });
-  doc.line(rightX, emRow3Y + emRowH + 3.6, rightX + rightColW, emRow3Y + emRowH + 3.6);
-
-  // Itens da Legenda (AT, FA, FE, FO, DE)
-  doc.setFontSize(5);
-  doc.setFont('helvetica', 'bold');
-  doc.text('AT', rightX + 2, emRow3Y + emRowH + 6.8);
-  doc.setFont('helvetica', 'normal');
-  doc.text('ATESTADO', rightX + 6, emRow3Y + emRowH + 6.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('FA', rightX + 23, emRow3Y + emRowH + 6.8);
-  doc.setFont('helvetica', 'normal');
-  doc.text('FALTA', rightX + 28, emRow3Y + emRowH + 6.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('FE', rightX + 42, emRow3Y + emRowH + 6.8);
-  doc.setFont('helvetica', 'normal');
-  doc.text('FÉRIAS', rightX + 47, emRow3Y + emRowH + 6.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('FO', rightX + 62, emRow3Y + emRowH + 6.8);
-  doc.setFont('helvetica', 'normal');
-  doc.text('FOLGA', rightX + 67, emRow3Y + emRowH + 6.8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.text('DE', rightX + 81, emRow3Y + emRowH + 6.8);
-  doc.setFont('helvetica', 'normal');
-  doc.text('DESLIGADO', rightX + 86, emRow3Y + emRowH + 6.8);
-
-  // 3. TABELA DE DIAS / CONTEÚDO PROGRAMÁTICO
-  const progTableY = headerY + headerH;
-  const diaColW = 27;
-  const temaColW = 70;
-  const conteudoColW = contentWidth - diaColW - temaColW;
-  const progRowH = 3.6;
-
-  // Cabeçalho da tabela de conteúdo
-  doc.setFillColor(255, 255, 255);
-  doc.rect(marginLeft, progTableY, contentWidth, progRowH, 'FD');
-  doc.line(marginLeft + diaColW, progTableY, marginLeft + diaColW, progTableY + progRowH * 8);
-  doc.line(marginLeft + diaColW + temaColW, progTableY, marginLeft + diaColW + temaColW, progTableY + progRowH * 8);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6.5);
-  doc.text('DIA', marginLeft + diaColW / 2, progTableY + 2.6, { align: 'center' });
-  doc.text('TEMA', marginLeft + diaColW + temaColW / 2, progTableY + 2.6, { align: 'center' });
-  doc.text(
-    'CONTEÚDO PROGRAMÁTICO (de acordo com as atividades a serem desenvolvidas)',
-    marginLeft + diaColW + temaColW + conteudoColW / 2,
-    progTableY + 2.6,
-    { align: 'center' }
-  );
-
-  // 7 Linhas para os 7 dias
-  diasMapeados.forEach((d, idx) => {
-    const rowY = progTableY + progRowH * (idx + 1);
-    doc.rect(marginLeft, rowY, contentWidth, progRowH);
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.8);
-    doc.text(d.dia.nome, marginLeft + diaColW / 2, rowY + 2.5, { align: 'center' });
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(5.3);
-
-    const tema = d.dds?.tema || '';
-    const conteudo = d.dds?.conteudo || '';
-
-    doc.text(doc.splitTextToSize(tema, temaColW - 2)[0] || '', marginLeft + diaColW + 2, rowY + 2.5);
-    doc.text(
-      doc.splitTextToSize(conteudo, conteudoColW - 2)[0] || '',
-      marginLeft + diaColW + temaColW + 2,
-      rowY + 2.5
-    );
-  });
-
-  // 4. TABELA PRINCIPAL DE PARTICIPANTES E EMOCIOGRAMA SEMANAL
-  const partTableY = progTableY + progRowH * 8;
-  const numColW = 6;
-  const nomeColW = 60;
-  const diasTotalW = contentWidth - numColW - nomeColW;
-  const diaBlockW = diasTotalW / 7; // ~31.28mm por dia da semana
-  const emoColW = 4.2; // 3 colunas de emoji = 12.6mm
-  const rubricaColW = diaBlockW - emoColW * 3; // ~18.68mm
-
-  // Cabeçalho dos Participantes (Linha 1: N° | NOME | 7 Dias)
-  const headH1 = 3.6;
-  const headH2 = 3.4;
-  const headH3 = 3.4;
-  const headH4 = 4.8;
-  const totalHeadH = headH1 + headH2 + headH3 + headH4; // 15.2mm
-
-  doc.setFillColor(255, 255, 255);
-  doc.rect(marginLeft, partTableY, contentWidth, totalHeadH, 'FD');
-
-  // Colunas N° e NOME
-  doc.rect(marginLeft, partTableY, numColW, totalHeadH);
-  doc.rect(marginLeft + numColW, partTableY, nomeColW, totalHeadH);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7);
-  doc.text('N°', marginLeft + numColW / 2, partTableY + totalHeadH / 2 + 1, { align: 'center' });
-  doc.text('NOME', marginLeft + numColW + nomeColW / 2, partTableY + totalHeadH / 2 + 1, { align: 'center' });
-
-  // Desenha os cabeçalhos dos 7 dias
-  diasMapeados.forEach((d, idx) => {
-    const diaX = marginLeft + numColW + nomeColW + idx * diaBlockW;
-
-    // Linha 1: Nome do Dia (ex: SEGUNDA - FEIRA)
-    doc.rect(diaX, partTableY, diaBlockW, headH1);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.5);
-    doc.text(d.dia.diaCurto, diaX + diaBlockW / 2, partTableY + 2.6, { align: 'center' });
-
-    // Linha 2: DATA
-    const h2Y = partTableY + headH1;
-    doc.rect(diaX, h2Y, diaBlockW, headH2);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.2);
-    doc.text('DATA:', diaX + 1.5, h2Y + 2.5);
-
-    doc.setFont('helvetica', 'normal');
-    const dataStr = d.dds?.data ? formatarDataApenas(d.dds.data) : intervalo.datasDias[idx];
-    doc.text(dataStr, diaX + 10, h2Y + 2.5);
-
-    // Linha 3: HORA
-    const h3Y = h2Y + headH2;
-    doc.rect(diaX, h3Y, diaBlockW, headH3);
-    doc.setFont('helvetica', 'bold');
-    doc.text('HORA:', diaX + 1.5, h3Y + 2.5);
-
-    doc.setFont('helvetica', 'normal');
-    const horaStr = d.dds?.horario ? formatarHoraApenas(d.dds.horario) : '########';
-    doc.text(horaStr, diaX + 10, h3Y + 2.5);
-
-    // Linha 4: Como estou me sentindo? / Rubrica
-    const h4Y = h3Y + headH3;
-    const emoBlockW = emoColW * 3;
-    doc.rect(diaX, h4Y, emoBlockW, headH4);
-    doc.rect(diaX + emoBlockW, h4Y, rubricaColW, headH4);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(4.2);
-    doc.text('Como estou', diaX + emoBlockW / 2, h4Y + 2.1, { align: 'center' });
-    doc.text('me sentindo?', diaX + emoBlockW / 2, h4Y + 3.9, { align: 'center' });
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.2);
-    doc.text('Rubrica', diaX + emoBlockW + rubricaColW / 2, h4Y + 3.1, { align: 'center' });
-  });
-
-  // LINHAS DOS PARTICIPANTES (Minimo 20 ou total de colaboradores ativos)
-  const partRowH = 4.4;
-  const bodyStartY = partTableY + totalHeadH;
-  const totalRows = Math.max(20, participantesAcumulados.length);
-
-  for (let rowIdx = 0; rowIdx < totalRows; rowIdx++) {
-    const rowY = bodyStartY + rowIdx * partRowH;
-    const part = participantesAcumulados[rowIdx];
-
-    // Coluna N°
-    doc.rect(marginLeft, rowY, numColW, partRowH);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6);
-    doc.setTextColor(0, 0, 0);
-    doc.text(String(rowIdx + 1), marginLeft + numColW / 2, rowY + 3.1, { align: 'center' });
-
-    // Coluna NOME
-    doc.rect(marginLeft + numColW, rowY, nomeColW, partRowH);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.8);
-    if (part) {
-      doc.text(part.nome.toUpperCase(), marginLeft + numColW + 1.5, rowY + 3.1);
-    }
-
-    // Colunas dos 7 Dias
-    diasMapeados.forEach((_, diaIdx) => {
-      const diaX = marginLeft + numColW + nomeColW + diaIdx * diaBlockW;
-      const emoBlockX = diaX;
-      const rubricaX = diaX + emoColW * 3;
-
-      // Sub-colunas dos Emojis (Verde, Amarelo, Vermelho)
-      const reg = part ? part.dias[diaIdx] : undefined;
-      const isAusente = Boolean(reg && reg.ausente);
-      const isPresent = Boolean(reg && reg.presente && !isAusente);
-      const emo = isPresent ? (reg.emociograma || 'BOM') : '';
-
-      // Coluna 1: BOM (Verde)
-      doc.setFillColor(220, 252, 231);
-      doc.rect(emoBlockX, rowY, emoColW, partRowH, 'FD');
-      drawEmociogramaIcon(
-        doc,
-        'BOM',
-        emoBlockX + emoColW / 2,
-        rowY + partRowH / 2,
-        1.4,
-        isPresent && emo === 'BOM'
-      );
-
-      // Coluna 2: REGULAR (Amarelo)
-      doc.setFillColor(254, 249, 195);
-      doc.rect(emoBlockX + emoColW, rowY, emoColW, partRowH, 'FD');
-      drawEmociogramaIcon(
-        doc,
-        'REGULAR',
-        emoBlockX + emoColW * 1.5,
-        rowY + partRowH / 2,
-        1.4,
-        isPresent && (emo === 'REGULAR' || emo === 'REGULA' || emo === 'REG')
-      );
-
-      // Coluna 3: RUIM (Vermelho)
-      doc.setFillColor(254, 226, 226);
-      doc.rect(emoBlockX + emoColW * 2, rowY, emoColW, partRowH, 'FD');
-      drawEmociogramaIcon(
-        doc,
-        'RUIM',
-        emoBlockX + emoColW * 2.5,
-        rowY + partRowH / 2,
-        1.4,
-        isPresent && emo === 'RUIM'
-      );
-
-      // Coluna Rubrica
-      doc.setFillColor(255, 255, 255);
-      doc.rect(rubricaX, rowY, rubricaColW, partRowH, 'FD');
-
-      if (isAusente) {
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(4.8);
-        doc.setTextColor(180, 0, 0);
-        const txtMotivo = sanitizeMotivoAusencia(reg?.motivoAusencia) || 'Ausente';
-        const line = doc.splitTextToSize(txtMotivo, rubricaColW - 0.5)[0] || txtMotivo;
-        doc.text(line, rubricaX + rubricaColW / 2, rowY + 3.1, { align: 'center' });
-        doc.setTextColor(0, 0, 0);
-      } else if (isPresent) {
-        // Se houver assinatura digital (base64) ou marcação de presença
-        if (reg.assinatura && reg.assinatura.startsWith('data:image')) {
-          console.log(`[DIAGNÓSTICO PDF FRONTEND] Desenhando assinatura participante ${part.idFuncionario} dia ${diaIdx}: ASSINATURA ENVIADA AO PDF: true, TAMANHO: ${reg.assinatura.length}`);
-          try {
-            doc.addImage(
-              reg.assinatura,
-              'PNG',
-              rubricaX + 1,
-              rowY + 0.4,
-              rubricaColW - 2,
-              partRowH - 0.8
-            );
-          } catch {
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(5);
-            doc.text('✓ Assinado', rubricaX + rubricaColW / 2, rowY + 3.1, { align: 'center' });
-          }
-        } else {
-          console.log(`[DIAGNÓSTICO PDF FRONTEND] Participante ${part.idFuncionario} dia ${diaIdx} sem imagem Base64: ASSINATURA ENVIADA AO PDF: false`);
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(5.5);
-          doc.text('✓', rubricaX + rubricaColW / 2, rowY + 3.1, { align: 'center' });
-        }
-      }
+    desenharFolhaSemanalOficial(doc, {
+      status,
+      ddsSemanaCarteira: rodadas[rodadaIdx],
+      diasMapeados,
+      participantesAcumulados,
+      carteiraNorm,
+      rodadaIdx,
+      totalRodadas: rodadas.length
     });
   }
-
-  // 5. LINHA DE ASSINATURA DO ENCARREGADO RESPONSÁVEL PELO DDS
-  const encRowY = bodyStartY + totalRows * partRowH;
-  const encRowH = 9.0;
-
-  // Bloco Esquerdo de texto (descrição fixa obrigatória)
-  doc.setFillColor(255, 255, 255);
-  doc.rect(marginLeft, encRowY, numColW + nomeColW, encRowH, 'FD');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(5.8);
-  doc.setTextColor(0, 0, 0);
-  doc.text('Assinatura do encarregado responsável pelo DDS', marginLeft + 2, encRowY + 5.2);
-
-  // 7 Caixas de Assinatura para cada dia (assinatura abaixo da descrição + nome do Responsável pelo DDS)
-  diasMapeados.forEach((d, diaIdx) => {
-    const diaX = marginLeft + numColW + nomeColW + diaIdx * diaBlockW;
-    doc.rect(diaX, encRowY, diaBlockW, encRowH);
-
-    const nomeRespDDS = d.dds?.encarregadoNome ? String(d.dds.encarregadoNome).trim() : '';
-    if (nomeRespDDS) {
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(4.4);
-      doc.setTextColor(60, 60, 60);
-      const nomeLinha = doc.splitTextToSize(nomeRespDDS, diaBlockW - 2)[0] || nomeRespDDS;
-      doc.text(nomeLinha, diaX + diaBlockW / 2, encRowY + 2.3, { align: 'center' });
-      doc.setTextColor(0, 0, 0);
-    }
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(4.8);
-    doc.text('Ass:', diaX + 1.2, encRowY + 6.4);
-
-    if (d.dds && d.dds.assinaturaEncarregado && String(d.dds.assinaturaEncarregado).startsWith('data:image')) {
-      console.log(`[DIAGNÓSTICO PDF FRONTEND] Desenhando assinatura encarregado dia ${diaIdx}: ASSINATURA ENVIADA AO PDF: true, TAMANHO: ${String(d.dds.assinaturaEncarregado).length}`);
-      try {
-        doc.addImage(
-          String(d.dds.assinaturaEncarregado),
-          'PNG',
-          diaX + 6.2,
-          encRowY + 2.8,
-          diaBlockW - 7.4,
-          encRowH - 3.4
-        );
-      } catch (err) {
-        console.warn(`[PDF] Erro ao renderizar assinatura encarregado do dia ${diaIdx}:`, err);
-      }
-    } else {
-      console.log(`[DIAGNÓSTICO PDF FRONTEND] Encarregado dia ${diaIdx} sem imagem Base64: ASSINATURA ENVIADA AO PDF: false`);
-    }
-  });
-
-  // 6. LINHA DE OBSERVAÇÃO
-  const obsRowY = encRowY + encRowH;
-  const obsRowH = 5.0;
-
-  doc.rect(marginLeft, obsRowY, contentWidth, obsRowH);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(6);
-  doc.text('Observação:', marginLeft + 2, obsRowY + 3.4);
-
-  if (rodadas.length > 1) {
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(5.5);
-    doc.setTextColor(90, 90, 90);
-    doc.text(`Folha ${rodadaIdx + 1} de ${rodadas.length}`, marginLeft + contentWidth - 2, obsRowY + 3.4, { align: 'right' });
-    doc.setTextColor(0, 0, 0);
-  }
-  } // Fim do loop de rodadas/páginas
 
   const t6 = performance.now();
   console.log(`[PERF PDF] T6: Desenho do jsPDF concluído (${(t6 - t5).toFixed(2)}ms)`);
@@ -1145,288 +1221,83 @@ export async function gerarPDFIndividualDDPS(
   }
 
   const doc = new jsPDF({
-    orientation: 'portrait',
+    orientation: 'landscape',
     unit: 'mm',
     format: 'a4'
   });
 
-  const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
-  const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
-  const margin = 12;
-  const contentW = pageWidth - margin * 2;
-  const bottomLimit = pageHeight - 16;
-
-  const dataExib = ddsCompleto.data ? formatarDataApenas(ddsCompleto.data) : 'Não informado';
-  const horaExib = ddsCompleto.horario ? formatarHoraApenas(ddsCompleto.horario) : 'Não informado';
-  const empresaStr = String((status as any)?.empresa || (status as any)?.contratada || '').trim();
-  const respSHE = String(ddsCompleto.responsavel || status?.responsavelPadrao || 'Não informado').trim();
-  const respDDSNome = String(ddsCompleto.encarregadoNome || '').trim();
-
-  // Cabeçalho institucional branco, limpo e corporativo (repetido em todas as páginas)
-  const desenharCabecalho = () => {
-    doc.setDrawColor(180, 185, 195);
-    doc.setFillColor(255, 255, 255);
-    doc.setLineWidth(0.35);
-    doc.rect(margin, 10, contentW, 24, 'FD');
-
-    // Faixa superior discreta
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.5);
-    doc.setTextColor(90, 96, 108);
-    doc.text(empresaStr ? `${empresaStr} | DDPS` : 'DDPS — REGISTRO INDIVIDUAL', margin + 4, 15.5);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`ID: ${ddsCompleto.idDDS}`, pageWidth - margin - 4, 15.5, { align: 'right' });
-
-    doc.setDrawColor(220, 224, 230);
-    doc.line(margin, 17.8, pageWidth - margin, 17.8);
-
-    // Título central
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.setTextColor(20, 24, 32);
-    doc.text('DIÁLOGO DIÁRIO PARTICIPATIVO DE SEGURANÇA', pageWidth / 2, 24.5, { align: 'center' });
-
-    doc.setDrawColor(220, 224, 230);
-    doc.line(margin, 27.2, pageWidth - margin, 27.2);
-
-    // Linha inferior: Data | Horário | Carteira | Responsável SHE
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(55, 62, 74);
-    const linhaMeta = `Data: ${dataExib}  |  Horário: ${horaExib}  |  ${carteiraExib}  |  Responsável SHE: ${respSHE}`;
-    doc.text(linhaMeta, pageWidth / 2, 31.6, { align: 'center' });
-    doc.setTextColor(0, 0, 0);
-  };
-
-  let y = 39;
-  desenharCabecalho();
-
-  const ensureSpace = (neededH: number) => {
-    if (y + neededH > bottomLimit) {
-      doc.addPage();
-      desenharCabecalho();
-      y = 39;
-    }
-  };
-
-  // Bloco de identificação do DDPS
-  const drawInfoField = (label: string, value: string, x: number, topY: number, width: number, minH = 11) => {
-    const safeVal = value && value.trim() ? value.trim() : 'Não informado';
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    const lines = doc.splitTextToSize(safeVal, width - 5);
-    const boxH = Math.max(minH, 6.2 + lines.length * 4.0);
-    doc.setDrawColor(195, 200, 208);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(x, topY, width, boxH, 'FD');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.setTextColor(100, 108, 120);
-    doc.text(label.toUpperCase(), x + 2.5, topY + 3.8);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    doc.setTextColor(20, 24, 32);
-    doc.text(lines, x + 2.5, topY + 8.0);
-    return boxH;
-  };
-
-  const halfW = contentW / 2;
-  const hRow1 = Math.max(
-    drawInfoField('Local', ddsCompleto.local || '', margin, y, halfW),
-    drawInfoField('Dia da Semana', ddsCompleto.diaSemana || '', margin + halfW, y, halfW)
-  );
-  y += hRow1 + 1.5;
-
-  const hRow2 = Math.max(
-    drawInfoField('Responsável SHE pelo DDS', respSHE, margin, y, halfW),
-    drawInfoField('Responsável pelo DDS', respDDSNome, margin + halfW, y, halfW)
-  );
-  y += hRow2 + 2.5;
-
-  // Tema
-  const temaLines = doc.splitTextToSize(ddsCompleto.tema || 'Não informado', contentW - 5);
-  const temaH = Math.max(12, 6.5 + temaLines.length * 4.3);
-  ensureSpace(temaH + 3);
-  y += drawInfoField('Tema', ddsCompleto.tema || 'Não informado', margin, y, contentW, 12) + 2.5;
-
-  // Conteúdo Programático
-  const conteudoLines = doc.splitTextToSize(ddsCompleto.conteudo || 'Não informado', contentW - 5);
-  const conteudoH = Math.max(18, 7 + conteudoLines.length * 4.0);
-  ensureSpace(conteudoH + 3);
-  y += drawInfoField('Conteúdo Programático', ddsCompleto.conteudo || 'Não informado', margin, y, contentW, 18) + 2.5;
-
-  // Observações (quando houver)
-  if (ddsCompleto.observacoes && ddsCompleto.observacoes.trim()) {
-    const obsLines = doc.splitTextToSize(ddsCompleto.observacoes.trim(), contentW - 5);
-    const obsH = Math.max(12, 6.5 + obsLines.length * 4.0);
-    ensureSpace(obsH + 3);
-    y += drawInfoField('Observações', ddsCompleto.observacoes.trim(), margin, y, contentW, 12) + 3;
-  } else {
-    y += 1.5;
+  // Determina o índice exato do dia da semana (0=Domingo .. 6=Sábado) deste registro
+  let diaIdx = -1;
+  if (
+    ddsCompleto.diaSemanaNumero !== undefined &&
+    ddsCompleto.diaSemanaNumero !== null &&
+    !isNaN(Number(ddsCompleto.diaSemanaNumero))
+  ) {
+    const n = Number(ddsCompleto.diaSemanaNumero);
+    if (n === 7) diaIdx = 0;
+    else if (n >= 0 && n <= 6) diaIdx = n;
+  }
+  if (diaIdx < 0 && ddsCompleto.diaSemana) {
+    const limpo = normalizarTexto(ddsCompleto.diaSemana);
+    const match = DIAS_DA_SEMANA_ORDEM_OFICIAL.find((dia) => {
+      const alvo = normalizarTexto(dia.nome);
+      return limpo && alvo && (limpo.includes(alvo) || alvo.includes(limpo));
+    });
+    if (match) diaIdx = match.numero;
+  }
+  if (diaIdx < 0 && ddsCompleto.data) {
+    const dt = parseDataUniversal(ddsCompleto.data);
+    if (dt) diaIdx = dt.getDay();
+  }
+  if (diaIdx < 0 || diaIdx > 6) {
+    diaIdx = 0;
   }
 
-  // Tabela de Participantes
-  ensureSpace(18);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
-  doc.setTextColor(25, 30, 40);
-  doc.text(`LISTA DE PRESENÇA E EMOCIOGRAMA (${participantes.length} participante(s))`, margin, y + 3.5);
-  y += 5.5;
+  // Monta os 7 dias oficiais, preenchendo EXCLUSIVAMENTE o dia deste registro (ID_DDS)
+  const diasMapeados: DayDDSData[] = DIAS_DA_SEMANA_ORDEM_OFICIAL.map((dia, idx) =>
+    idx === diaIdx
+      ? { dia, dds: ddsCompleto, participantes }
+      : { dia, dds: undefined, participantes: [] }
+  );
 
-  const colN = 10;
-  const colNome = 86;
-  const colEmo = 30;
-  const colAss = contentW - colN - colNome - colEmo;
-
-  const drawPartHeader = () => {
-    doc.setDrawColor(160, 166, 176);
-    doc.setFillColor(244, 246, 248);
-    doc.rect(margin, y, contentW, 7, 'FD');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7);
-    doc.setTextColor(35, 42, 54);
-    doc.text('Nº', margin + colN / 2, y + 4.7, { align: 'center' });
-    doc.text('NOME DO PARTICIPANTE', margin + colN + 2, y + 4.7);
-    doc.text('EMOCIOGRAMA', margin + colN + colNome + colEmo / 2, y + 4.7, { align: 'center' });
-    doc.text('ASSINATURA / JUSTIFICATIVA', margin + colN + colNome + colEmo + colAss / 2, y + 4.7, { align: 'center' });
-    y += 7;
-  };
-
-  drawPartHeader();
-
+  // Ordena colaboradores alfabeticamente e popula apenas a coluna correspondente a este ID_DDS
   const partSorted = [...participantes].sort((a, b) =>
     String(a.nome || '').localeCompare(String(b.nome || ''), 'pt-BR')
   );
 
-  const rowH = 9.5;
-  if (partSorted.length === 0) {
-    doc.setDrawColor(195, 200, 208);
-    doc.rect(margin, y, contentW, 9);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.setTextColor(110, 115, 125);
-    doc.text('Nenhum participante registrado neste diálogo.', margin + contentW / 2, y + 5.7, { align: 'center' });
-    y += 9;
-  } else {
-    partSorted.forEach((p, idx) => {
-      if (y + rowH > bottomLimit) {
-        doc.addPage();
-        desenharCabecalho();
-        y = 39;
-        drawPartHeader();
-      }
-
-      doc.setDrawColor(195, 200, 208);
-      doc.setFillColor(255, 255, 255);
-      doc.rect(margin, y, colN, rowH, 'FD');
-      doc.rect(margin + colN, y, colNome, rowH, 'FD');
-      doc.rect(margin + colN + colNome, y, colEmo, rowH, 'FD');
-      doc.rect(margin + colN + colNome + colEmo, y, colAss, rowH, 'FD');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.5);
-      doc.setTextColor(40, 45, 55);
-      doc.text(String(idx + 1), margin + colN / 2, y + 5.8, { align: 'center' });
-
-      const nomeFmt = doc.splitTextToSize(String(p.nome || '').toUpperCase(), colNome - 4)[0] || '';
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.text(nomeFmt, margin + colN + 2, y + 5.8);
-
-      const isAusente = Boolean(p.ausente);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7);
-      if (isAusente) {
-        doc.setTextColor(175, 30, 30);
-        doc.text('AUSENTE', margin + colN + colNome + colEmo / 2, y + 5.8, { align: 'center' });
-        const motivo = sanitizeMotivoAusencia(p.motivoAusencia) || 'Ausente';
-        doc.text(motivo, margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
-      } else {
-        const emo = String(p.emociograma || 'BOM').toUpperCase();
-        if (emo === 'BOM') doc.setTextColor(21, 128, 61);
-        else if (emo === 'REGULAR') doc.setTextColor(161, 98, 7);
-        else doc.setTextColor(185, 28, 28);
-        doc.text(emo, margin + colN + colNome + colEmo / 2, y + 5.8, { align: 'center' });
-        doc.setTextColor(0, 0, 0);
-
-        if (p.assinatura && String(p.assinatura).startsWith('data:image')) {
-          try {
-            doc.addImage(String(p.assinatura), 'PNG', margin + colN + colNome + colEmo + 6, y + 0.8, colAss - 12, rowH - 1.6);
-          } catch {
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(7);
-            doc.text('Assinado', margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
-          }
-        } else {
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(7);
-          doc.text('Presença confirmada', margin + colN + colNome + colEmo + colAss / 2, y + 5.8, { align: 'center' });
+  const participantesAcumulados: CumulativeParticipant[] = partSorted.map((p) => {
+    const isAusente = Boolean(p.ausente);
+    return {
+      idFuncionario: p.idFuncionario,
+      nome: String(p.nome || '').trim(),
+      cargo: p.cargo,
+      primeiroDiaIndex: diaIdx,
+      dias: {
+        [diaIdx]: {
+          emociograma: isAusente ? undefined : String(p.emociograma || 'BOM').toUpperCase(),
+          assinatura: isAusente ? undefined : (p.assinatura ? String(p.assinatura) : undefined),
+          presente: !isAusente,
+          ausente: isAusente,
+          motivoAusencia: isAusente ? (sanitizeMotivoAusencia(p.motivoAusencia) || 'AUSENTE') : undefined
         }
       }
+    };
+  });
 
-      doc.setTextColor(0, 0, 0);
-      y += rowH;
-    });
-  }
+  // Garante que o objeto salvo tenha a carteira normalizada exibida no cabeçalho
+  const ddsParaExibicao: DDS = {
+    ...ddsCompleto,
+    carteira: carteiraExib
+  };
 
-  // Bloco fixo obrigatório de assinatura do responsável pelo DDS
-  y += 6;
-  const sigBoxH = 34;
-  ensureSpace(sigBoxH + 2);
-
-  doc.setDrawColor(160, 166, 176);
-  doc.setFillColor(255, 255, 255);
-  doc.rect(margin, y, contentW, sigBoxH, 'FD');
-
-  // Descrição fixa exata solicitada
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(20, 24, 32);
-  doc.text('Assinatura do encarregado responsável pelo DDS', margin + contentW / 2, y + 6.5, { align: 'center' });
-
-  // Área da assinatura digital abaixo da descrição fixa
-  if (ddsCompleto.assinaturaEncarregado && String(ddsCompleto.assinaturaEncarregado).startsWith('data:image')) {
-    try {
-      doc.addImage(
-        String(ddsCompleto.assinaturaEncarregado),
-        'PNG',
-        margin + contentW / 2 - 36,
-        y + 8.5,
-        72,
-        16
-      );
-    } catch (err) {
-      console.warn('[PDF INDIVIDUAL] Erro ao desenhar assinatura do responsável:', err);
-    }
-  }
-
-  // Linha e nome digitado em "Responsável pelo DDS"
-  doc.setDrawColor(100, 108, 120);
-  doc.setLineWidth(0.3);
-  doc.line(margin + contentW / 2 - 48, y + 26, margin + contentW / 2 + 48, y + 26);
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  doc.setTextColor(35, 42, 54);
-  doc.text(
-    respDDSNome ? `Responsável pelo DDS: ${respDDSNome}` : 'Responsável pelo DDS: Não informado',
-    margin + contentW / 2,
-    y + 30.8,
-    { align: 'center' }
-  );
-
-  // Rodapé discreto com paginação própria (Página X de Y)
-  const totalPages = doc.getNumberOfPages();
-  for (let p = 1; p <= totalPages; p++) {
-    doc.setPage(p);
-    doc.setDrawColor(220, 224, 230);
-    doc.line(margin, pageHeight - 12, pageWidth - margin, pageHeight - 12);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.setTextColor(110, 118, 130);
-    doc.text(`DDPS • Registro ${ddsCompleto.idDDS}`, margin, pageHeight - 7.5);
-    doc.text(`Página ${p} de ${totalPages}`, pageWidth - margin, pageHeight - 7.5, { align: 'right' });
-  }
+  desenharFolhaSemanalOficial(doc, {
+    status,
+    ddsSemanaCarteira: [ddsParaExibicao],
+    diasMapeados,
+    participantesAcumulados,
+    carteiraNorm: carteiraExib,
+    observacaoExtra: ddsCompleto.observacoes ? String(ddsCompleto.observacoes).trim() : ''
+  });
 
   const safeId = String(ddsCompleto.idDDS).replace(/[^a-zA-Z0-9_-]/g, '_');
   doc.save(`DDPS_Individual_${slugCarteira(carteiraExib)}_${safeId}.pdf`);
